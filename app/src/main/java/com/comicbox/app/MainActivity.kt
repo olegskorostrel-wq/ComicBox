@@ -1,0 +1,124 @@
+package com.comicbox.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.comicbox.app.ui.library.AboutScreen
+import com.comicbox.app.ui.library.LibraryScreen
+import com.comicbox.app.ui.photos.PhotoZipScreen
+import com.comicbox.app.ui.reader.BookScreen
+import com.comicbox.app.ui.theme.ComicBoxTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+        setContent { ComicBoxTheme { ComicBoxApp() } }
+    }
+}
+
+@Composable
+private fun ComicBoxApp(model: ComicViewModel = viewModel()) {
+    val comics by model.comics.collectAsStateWithLifecycle()
+    var about by rememberSaveable { mutableStateOf(false) }
+    var photosOpen by rememberSaveable { mutableStateOf(false) }
+    var galleryId by rememberSaveable { mutableStateOf<String?>(null) }
+    var exportId by rememberSaveable { mutableStateOf<String?>(null) }
+    val snackbar = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
+        if (it.isNotEmpty()) model.importBooks(it)
+    }
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val id = galleryId
+        galleryId = null
+        if (id != null && uri != null) model.galleryCover(id, uri)
+    }
+    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.comicbook+zip")) { uri ->
+        val id = exportId
+        exportId = null
+        if (id != null && uri != null) model.export(id, uri)
+    }
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) model.addPhotos(uris)
+    }
+    val photoExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) model.exportPhotos(uri)
+    }
+    LaunchedEffect(model) {
+        model.events.collect { snackbar.showSnackbar(context.getString(it)) }
+    }
+    BackHandler(enabled = model.session != null || about || photosOpen || model.busy) {
+        if (!model.busy) {
+            if (about) about = false
+            else if (photosOpen) { photosOpen = false; model.clearPhotos() }
+            else model.back()
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
+        Surface(Modifier.fillMaxSize()) {
+            when {
+                about -> AboutScreen(model.rememberPage, model::changeRememberPage, onBack = { about = false })
+                photosOpen -> PhotoZipScreen(model.photos, !model.busy,
+                    onBack = { photosOpen = false; model.clearPhotos() },
+                    onAdd = { photoPicker.launch(arrayOf("image/*")) },
+                    onSave = { photoExporter.launch("ComicBox-photos.zip") },
+                    onRemove = model::removePhoto, onMove = model::movePhoto)
+                model.session != null -> {
+                    val session = checkNotNull(model.session)
+                    BookScreen(session, model.busy, model::back, model::saveImport,
+                        model::selectedCover, model::progress, model::savePages)
+                }
+                else -> LibraryScreen(
+                    comics = comics, repository = model.repository, enabled = !model.busy,
+                    onImport = { importer.launch(arrayOf("application/zip", "application/x-cbz",
+                        "application/vnd.comicbook+zip", "application/pdf", "application/octet-stream")) },
+                    onOpen = { model.open(it, BookMode.READER) },
+                    onGalleryCover = { galleryId = it.id; gallery.launch(arrayOf("image/*")) },
+                    onPageCover = { model.open(it, BookMode.COVER) },
+                    onResetCover = model::resetCover, onRename = model::rename,
+                    onDelete = model::delete, onAbout = { about = true }, onPhotos = { photosOpen = true },
+                    onEditPages = { model.open(it, BookMode.EDIT_PAGES) },
+                    sort = model.sort, onSort = model::changeSort, tracksProgress = model::tracksProgress,
+                    progressOverrides = model.progressOverrides, onBookProgress = model::setBookProgress,
+                    onExport = { comic ->
+                        exportId = comic.id
+                        val name = comic.title.map { if (it in "/\\:*?\"<>|" || it.code < 32) '_' else it }.joinToString("").take(120)
+                        exporter.launch("${name.ifBlank { "ComicBox" }}.cbz")
+                    }
+                )
+            }
+        }
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+        if (model.busy) {
+            androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
+                Surface(shape = MaterialTheme.shapes.large) {
+                    Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator()
+                        model.photoProgress?.let { done ->
+                            Text(context.getString(R.string.photos_progress, done, model.photos.size), Modifier.padding(top = 16.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

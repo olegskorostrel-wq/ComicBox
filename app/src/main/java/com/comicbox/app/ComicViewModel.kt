@@ -1,0 +1,180 @@
+package com.comicbox.app
+
+import android.app.Application
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.comicbox.app.data.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+enum class BookMode { TRIM, READER, COVER, EDIT_PAGES }
+data class BookSession(val comic: Comic, val pages: BookPages, val mode: BookMode)
+
+class ComicViewModel(application: Application) : AndroidViewModel(application) {
+    val repository = (application as App).repository
+    val comics = repository.comics.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val readingSettings = ReadingSettings(application)
+    var sort by mutableStateOf(readingSettings.sort())
+        private set
+    var rememberPage by mutableStateOf(readingSettings.global())
+        private set
+    var progressOverrides by mutableStateOf(readingSettings.overrides())
+        private set
+    fun changeSort(value: LibrarySort) { sort = value; readingSettings.setSort(value) }
+    fun changeRememberPage(value: Boolean) { rememberPage = value; readingSettings.setGlobal(value) }
+    fun setBookProgress(id: String, value: ProgressMode) {
+        readingSettings.setBook(id, value)
+        progressOverrides = if (value == ProgressMode.DEFAULT) progressOverrides - id else progressOverrides + (id to value)
+    }
+    fun tracksProgress(id: String): Boolean = when (progressOverrides[id] ?: ProgressMode.DEFAULT) {
+        ProgressMode.DEFAULT -> rememberPage
+        ProgressMode.ON -> true
+        ProgressMode.OFF -> false
+    }
+    var session by mutableStateOf<BookSession?>(null)
+        private set
+    var busy by mutableStateOf(false)
+        private set
+    var photos by mutableStateOf<List<SelectedPhoto>>(emptyList())
+        private set
+    var photoProgress by mutableStateOf<Int?>(null)
+        private set
+    fun addPhotos(uris: List<Uri>) = operation(R.string.photos_add_failed) {
+        val known = photos.mapTo(HashSet()) { it.uri }
+        photos = photos + PhotoZip.describe(getApplication(), uris.distinct().filterNot { it in known })
+    }
+    fun removePhoto(id: String) { if (!busy) photos = photos.filterNot { it.id == id } }
+    fun movePhoto(id: String, offset: Int) {
+        if (busy) return
+        val from = photos.indexOfFirst { it.id == id }
+        val to = from + offset
+        if (from < 0 || to !in photos.indices) return
+        photos = photos.toMutableList().apply { add(to, removeAt(from)) }
+    }
+    fun clearPhotos() { if (!busy) photos = emptyList() }
+    fun exportPhotos(uri: Uri) = operation(R.string.photos_zip_failed) {
+        val selection = photos
+        photoProgress = 0
+        try {
+            PhotoZip.write(getApplication(), selection, uri) { done ->
+                withContext(kotlinx.coroutines.Dispatchers.Main) { photoProgress = done }
+            }
+            messages.send(R.string.photos_zip_saved)
+        } finally { photoProgress = null }
+    }
+    private var pending: PendingImport? = null
+    private val queue = ArrayDeque<Uri>()
+    private val messages = Channel<Int>(Channel.BUFFERED)
+    val events = messages.receiveAsFlow()
+
+    private fun operation(failure: Int, block: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        viewModelScope.launch {
+            try { block() }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { messages.send(failure) }
+            finally { busy = false }
+        }
+    }
+    fun importBooks(uris: List<Uri>) = operation(R.string.import_failed) {
+        queue.addAll(uris)
+        prepareNext()
+    }
+    private suspend fun prepareNext() {
+        while (queue.isNotEmpty()) {
+            val uri = queue.removeFirst()
+            var prepared: PendingImport? = null
+            try {
+                prepared = repository.prepare(uri)
+                val pages = BookPages.open(File(prepared.directory, prepared.comic.fileName), prepared.comic.isPdf)
+                pending = prepared
+                session = BookSession(prepared.comic, pages, BookMode.TRIM)
+                return
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) { prepared?.let { repository.discard(it) } }
+                throw e
+            } catch (_: Exception) {
+                prepared?.let { repository.discard(it) }
+                messages.send(R.string.import_failed)
+            }
+        }
+    }
+    fun saveImport(excluded: Set<Int>) = operation(R.string.import_failed) {
+        val current = pending ?: return@operation
+        val map = current.comic.pageMap.filterNot { it in excluded }
+        if (map.isEmpty()) return@operation
+        repository.commit(current, map)
+        session?.pages?.close()
+        session = null
+        pending = null
+        messages.send(R.string.import_saved)
+        prepareNext()
+    }
+    fun open(comic: Comic, mode: BookMode) = operation(R.string.open_failed) {
+        val pages = BookPages.open(repository.book(comic), comic.isPdf)
+        if (mode == BookMode.READER) repository.dao.updateOpened(comic.id, System.currentTimeMillis())
+        val opened = if (mode == BookMode.READER && !tracksProgress(comic.id)) comic.copy(lastPos = 0) else comic
+        session = BookSession(opened, pages, mode)
+    }
+    fun back() = operation(R.string.open_failed) {
+        session?.pages?.close()
+        session = null
+        pending?.let { repository.discard(it) }
+        pending = null
+        prepareNext()
+    }
+    fun galleryCover(id: String, uri: Uri) = operation(R.string.cover_failed) {
+        val comic = checkNotNull(repository.dao.getById(id))
+        repository.galleryCover(comic, uri)
+        messages.send(R.string.cover_saved)
+    }
+    fun selectedCover(page: Int) = operation(R.string.cover_failed) {
+        val current = session ?: return@operation
+        repository.pageCover(current.comic, page)
+        current.pages.close()
+        session = null
+        messages.send(R.string.cover_saved)
+    }
+    fun resetCover(comic: Comic) = operation(R.string.cover_failed) {
+        repository.pageCover(comic, comic.pageMap.first(), false)
+        messages.send(R.string.cover_saved)
+    }
+    fun rename(comic: Comic, title: String) = operation(R.string.rename_failed) {
+        repository.rename(comic, title)
+        messages.send(R.string.rename_saved)
+    }
+    fun delete(comic: Comic) = operation(R.string.delete_failed) {
+        repository.delete(comic)
+        setBookProgress(comic.id, ProgressMode.DEFAULT)
+        messages.send(R.string.book_deleted)
+    }
+    fun savePages(excluded: Set<Int>) = operation(R.string.pages_failed) {
+        val current = session ?: return@operation
+        val map = (0 until current.pages.count).filterNot { it in excluded }
+        repository.updatePages(current.comic, map)
+        current.pages.close()
+        session = null
+        messages.send(R.string.pages_saved)
+    }
+    fun export(id: String, uri: Uri) = operation(R.string.export_failed) {
+        repository.export(checkNotNull(repository.dao.getById(id)), uri)
+        messages.send(R.string.export_saved)
+    }
+    fun progress(id: String, position: Int) {
+        viewModelScope.launch {
+            if (tracksProgress(id)) repository.dao.updateProgress(id, position, System.currentTimeMillis())
+        }
+    }
+}
