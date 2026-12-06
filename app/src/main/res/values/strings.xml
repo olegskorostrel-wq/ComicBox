@@ -101,4 +101,7 @@
     <string name="tracking_disabled">Запоминание выключено</string>
     <string name="tracking_effective_on">Сейчас: запоминание включено</string>
     <string name="tracking_effective_off">Сейчас: запоминание выключено</string>
+    <string name="archive_name">Название архива</string>
+    <string name="archive_zip_hint">Расширение .zip добавится автоматически.</string>
+    <string name="archive_name_invalid">Введи непустое допустимое название без служебных символов и точки в конце. Слишком длинные названия запрещены.</string>
 </resources>

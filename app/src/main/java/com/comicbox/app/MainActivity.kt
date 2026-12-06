@@ -40,6 +40,8 @@ private fun ComicBoxApp(model: ComicViewModel = viewModel()) {
     val comics by model.comics.collectAsStateWithLifecycle()
     var about by rememberSaveable { mutableStateOf(false) }
     var photosOpen by rememberSaveable { mutableStateOf(false) }
+    var archiveDialog by rememberSaveable { mutableStateOf(false) }
+    var archiveName by rememberSaveable { mutableStateOf("ComicBox-photos") }
     var galleryId by rememberSaveable { mutableStateOf<String?>(null) }
     var exportId by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbar = remember { SnackbarHostState() }
@@ -80,7 +82,7 @@ private fun ComicBoxApp(model: ComicViewModel = viewModel()) {
                 photosOpen -> PhotoZipScreen(model.photos, !model.busy,
                     onBack = { photosOpen = false; model.clearPhotos() },
                     onAdd = { photoPicker.launch(arrayOf("image/*")) },
-                    onSave = { photoExporter.launch("ComicBox-photos.zip") },
+                    onSave = { archiveDialog = true },
                     onRemove = model::removePhoto, onMove = model::movePhoto)
                 model.session != null -> {
                     val session = checkNotNull(model.session)
@@ -108,6 +110,40 @@ private fun ComicBoxApp(model: ComicViewModel = viewModel()) {
             }
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+        if (archiveDialog) {
+            val baseName = archiveName.trim().let { value ->
+                var name = value
+                while (name.endsWith(".zip", ignoreCase = true)) name = name.dropLast(4).trimEnd()
+                name
+            }
+            val validName = baseName.isNotBlank() && baseName !in setOf(".", "..") &&
+                !baseName.endsWith('.') && baseName.toByteArray(Charsets.UTF_8).size <= 251 &&
+                baseName.none { it in "/\\:*?\"<>|" || it.code < 32 || it.code == 127 } &&
+                !Regex("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\\..*)?").matches(baseName)
+            AlertDialog(
+                onDismissRequest = { archiveDialog = false },
+                title = { Text(context.getString(R.string.photos_save)) },
+                text = {
+                    OutlinedTextField(
+                        value = archiveName, onValueChange = { archiveName = it }, singleLine = true,
+                        label = { Text(context.getString(R.string.archive_name)) },
+                        isError = !validName,
+                        supportingText = {
+                            Text(context.getString(if (validName) R.string.archive_zip_hint else R.string.archive_name_invalid))
+                        }
+                    )
+                },
+                confirmButton = {
+                    TextButton(enabled = validName, onClick = {
+                        archiveDialog = false
+                        photoExporter.launch("$baseName.zip")
+                    }) { Text(context.getString(R.string.save)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { archiveDialog = false }) { Text(context.getString(R.string.cancel)) }
+                }
+            )
+        }
         if (model.busy) {
             androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
                 Surface(shape = MaterialTheme.shapes.large) {
