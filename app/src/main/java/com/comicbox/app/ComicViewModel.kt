@@ -9,6 +9,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.comicbox.app.data.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,6 +86,79 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
     private val messages = Channel<Int>(Channel.BUFFERED)
     val events = messages.receiveAsFlow()
 
+    // Keep potentially signed URLs in memory only, including during rotation.
+    var linkText by mutableStateOf<String?>(null)
+        private set
+    var linkError by mutableStateOf<Int?>(null)
+        private set
+    var transfer by mutableStateOf<Transfer?>(null)
+        private set
+    var choices by mutableStateOf(emptyList<LinkChoice>())
+        private set
+    private var selection: CompletableDeferred<LinkChoice>? = null
+    private var download: Job? = null
+
+    fun editLink(value: String?) {
+        if (busy) return
+        linkText = value?.take(8193)
+        linkError = null
+    }
+
+    fun cancelLink() {
+        if (busy) download?.cancel() else editLink(null)
+    }
+
+    fun chooseLink(choice: LinkChoice) { selection?.complete(choice) }
+
+    fun importLink() {
+        val url = linkText ?: return
+        if (busy || session != null) return
+        busy = true
+        linkError = null
+        transfer = Transfer()
+        download = viewModelScope.launch {
+            var prepared: PendingImport? = null
+            var failure = R.string.link_network
+            try {
+                prepared = repository.prepareImport { file ->
+                    val downloader = ComicDownload(file) { status ->
+                        withContext(Dispatchers.Main) { transfer = status }
+                    }
+                    val title = downloader.download(url) { options ->
+                        withContext(Dispatchers.Main) {
+                            val answer = CompletableDeferred<LinkChoice>()
+                            selection = answer
+                            choices = options
+                            try { answer.await() }
+                            finally { choices = emptyList(); selection = null }
+                        }
+                    }
+                    failure = R.string.import_failed
+                    title
+                }
+                showImport(prepared)
+                prepared = null
+                linkText = null
+            } catch (error: CancellationException) {
+                linkText = null
+                throw error
+            } catch (error: Exception) {
+                if (!isActive) linkText = null
+                else linkError = (error as? DownloadFailure)?.messageId ?: failure
+            } finally {
+                withContext(NonCancellable) { prepared?.let { repository.discard(it) } }
+                transfer = null
+                busy = false
+            }
+        }
+    }
+
+    private suspend fun showImport(prepared: PendingImport) {
+        val pages = BookPages.open(File(prepared.directory, prepared.comic.fileName), prepared.comic.isPdf)
+        pending = prepared
+        session = BookSession(prepared.comic, pages, BookMode.TRIM)
+    }
+
     private fun operation(failure: Int, block: suspend () -> Unit) {
         if (busy) return
         busy = true
@@ -103,9 +180,7 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
             var prepared: PendingImport? = null
             try {
                 prepared = repository.prepare(uri)
-                val pages = BookPages.open(File(prepared.directory, prepared.comic.fileName), prepared.comic.isPdf)
-                pending = prepared
-                session = BookSession(prepared.comic, pages, BookMode.TRIM)
+                showImport(prepared)
                 if (failed) messages.trySend(R.string.import_failed)
                 return
             } catch (e: CancellationException) {

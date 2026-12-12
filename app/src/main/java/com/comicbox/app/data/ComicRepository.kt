@@ -90,46 +90,49 @@ class ComicRepository(private val context: Context) {
         }
     }
 
-    suspend fun prepare(uri: Uri): PendingImport {
+    suspend fun prepare(uri: Uri): PendingImport = prepareImport { raw ->
+        val resolver = context.contentResolver
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        } ?: uri.lastPathSegment.orEmpty()
+        requireNotNull(resolver.openInputStream(uri)).use { input ->
+            raw.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                }
+            }
+        }
+        name.substringBeforeLast('.').ifBlank { name }
+    }
+
+    // Both sources write directly to the same private staging file. No duplicate copy.
+    internal suspend fun prepareImport(write: suspend (File) -> String): PendingImport {
         var acquiredDirectory: File? = null
         try {
             return withContext(Dispatchers.IO) {
                 recovered.await()
-                val resolver = context.contentResolver
-                val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    if (it.moveToFirst()) it.getString(0) else null
-                } ?: uri.lastPathSegment.orEmpty()
                 val pending = File(context.cacheDir, "imports/${UUID.randomUUID()}")
                 acquiredDirectory = pending
                 check(pending.mkdirs())
+                val raw = File(pending, "source")
+                val title = write(raw)
+                val signature = ByteArray(5)
+                raw.inputStream().use { it.read(signature) }
+                val isPdf = signature.contentEquals("%PDF-".toByteArray(Charsets.US_ASCII))
+                val fileName = if (isPdf) "book.pdf" else "book.zip"
+                val file = File(pending, fileName)
+                check(raw.renameTo(file))
+                val pages = BookPages.open(file, isPdf)
                 try {
-                    val raw = File(pending, "source")
-                    requireNotNull(resolver.openInputStream(uri)).use { input ->
-                        raw.outputStream().use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                output.write(buffer, 0, read)
-                            }
-                        }
-                    }
-                    val signature = ByteArray(5)
-                    raw.inputStream().use { it.read(signature) }
-                    val isPdf = signature.contentEquals("%PDF-".toByteArray(Charsets.US_ASCII))
-                    val fileName = if (isPdf) "book.pdf" else "book.zip"
-                    val file = File(pending, fileName)
-                    check(raw.renameTo(file))
-                    val pages = BookPages.open(file, isPdf)
-                    try {
-                        require(pages.count > 0)
-                        // Validate at least one actual image before offering the import screen.
-                        pages.image(0, 200)
-                        PendingImport(Comic(UUID.randomUUID().toString(), name.substringBeforeLast('.').ifBlank { name },
-                            fileName, isPdf, pages.count, (0 until pages.count).toList()), pending)
-                    } finally { pages.close() }
-                } catch (e: Throwable) { pending.deleteRecursively(); throw e }
+                    require(pages.count > 0)
+                    pages.image(0, 200)
+                    PendingImport(Comic(UUID.randomUUID().toString(), title,
+                        fileName, isPdf, pages.count, (0 until pages.count).toList()), pending)
+                } finally { pages.close() }
             }
         } catch (error: Throwable) {
             withContext(Dispatchers.IO + NonCancellable) { acquiredDirectory?.deleteRecursively() }

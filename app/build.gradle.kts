@@ -12,8 +12,9 @@ android {
         applicationId = "com.comicbox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
+        testInstrumentationRunner = "com.comicbox.app.LinkChecks"
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -23,7 +24,7 @@ android {
 }
 kotlin { jvmToolchain(17) }
 
-// Network access is used only for user-requested updates from GitHub.
+// Network access is user-initiated (book imports and updates).
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

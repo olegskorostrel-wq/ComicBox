@@ -29,7 +29,7 @@ import com.comicbox.app.data.ProgressMode
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen(
-    comics: List<Comic>, repository: ComicRepository, enabled: Boolean,
+    comics: List<Comic>, repository: ComicRepository, enabled: Boolean, onLink: () -> Unit,
     onImport: () -> Unit, onOpen: (Comic) -> Unit, onGalleryCover: (Comic) -> Unit,
     onPageCover: (Comic) -> Unit, onResetCover: (Comic) -> Unit,
     onRename: (Comic, String) -> Unit, onDelete: (Comic) -> Unit, onAbout: () -> Unit,
@@ -46,6 +46,7 @@ fun LibraryScreen(
     var search by rememberSaveable { mutableStateOf("") }
     Scaffold(topBar = {
         TopAppBar(title = { Text(stringResource(R.string.app_name)) }, actions = {
+            TextButton(onClick = onLink, enabled = enabled) { Text(stringResource(R.string.link_open)) }
             TextButton(onClick = onAbout, enabled = enabled) { Text(stringResource(R.string.about_title)) }
         })
     }, bottomBar = {

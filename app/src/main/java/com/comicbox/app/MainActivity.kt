@@ -1,6 +1,7 @@
 package com.comicbox.app
 
 import android.os.Bundle
+import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -20,26 +21,48 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.comicbox.app.ui.library.AboutScreen
 import com.comicbox.app.ui.library.LibraryScreen
+import com.comicbox.app.ui.library.LinkDialog
 import com.comicbox.app.ui.photos.PhotoZipScreen
 import com.comicbox.app.ui.reader.BookScreen
 import com.comicbox.app.ui.theme.ComicBoxTheme
 
 class MainActivity : ComponentActivity() {
+    private var sharedLink by mutableStateOf<String?>(null)
+
+    private fun receiveLink(intent: Intent) {
+        if (intent.action != Intent.ACTION_SEND) return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.take(16384) ?: return
+        sharedLink = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE).find(text)?.value.orEmpty()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveLink(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
-        setContent { ComicBoxTheme { ComicBoxApp() } }
+        if (savedInstanceState == null) receiveLink(intent)
+        setContent { ComicBoxTheme { ComicBoxApp(sharedLink, { sharedLink = null }) } }
     }
 }
 
 @Composable
-private fun ComicBoxApp(model: ComicViewModel = viewModel()) {
+private fun ComicBoxApp(shared: String?, consumeShare: () -> Unit, model: ComicViewModel = viewModel()) {
     val comics by model.comics.collectAsStateWithLifecycle()
     var about by rememberSaveable { mutableStateOf(false) }
     var photosOpen by rememberSaveable { mutableStateOf(false) }
+    val canReceive = !model.busy && model.session == null && !about && !photosOpen
+    LaunchedEffect(shared, canReceive) {
+        if (shared != null && canReceive) {
+            model.editLink(shared)
+            consumeShare()
+        }
+    }
     var archiveDialog by rememberSaveable { mutableStateOf(false) }
     var archiveName by rememberSaveable { mutableStateOf("ComicBox-photos") }
     var galleryId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -91,6 +114,7 @@ private fun ComicBoxApp(model: ComicViewModel = viewModel()) {
                 }
                 else -> LibraryScreen(
                     comics = comics, repository = model.repository, enabled = !model.busy,
+                    onLink = { model.editLink("") },
                     onImport = { importer.launch(arrayOf("application/zip", "application/x-cbz",
                         "application/vnd.comicbook+zip", "application/pdf", "application/octet-stream")) },
                     onOpen = { model.open(it, BookMode.READER) },
@@ -144,7 +168,9 @@ private fun ComicBoxApp(model: ComicViewModel = viewModel()) {
                 }
             )
         }
-        if (model.busy) {
+        if (model.linkText != null) {
+            LinkDialog(model)
+        } else if (model.busy) {
             androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
                 Surface(shape = MaterialTheme.shapes.large) {
                     Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
