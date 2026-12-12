@@ -30,11 +30,14 @@ private val client by lazy {
         }).build()
 }
 
-private suspend fun <T> OkHttpClient.fetch(start: HttpUrl, read: suspend (Response) -> T): T = coroutineScope {
+private suspend fun <T> OkHttpClient.fetch(start: HttpUrl, chapter: Chapter? = null, read: suspend (Response) -> T): T = coroutineScope {
     var url = start
     repeat(6) {
         ensureActive()
-        val call = newCall(Request.Builder().url(url).header("User-Agent", "ComicBox/Android").build())
+        val request = Request.Builder().url(url).header("User-Agent", chapter?.userAgent ?: "ComicBox/Android")
+        // Never send cookies, private query parameters or the reading path to image hosts.
+        if (chapter != null) request.header("Referer", chapter.origin)
+        val call = newCall(request.build())
         val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { call.cancel() }
         }
@@ -144,12 +147,19 @@ internal class ComicDownload(
         if (saved != null) return saved
         val choice = choose(choices)
         if (!choice.gallery) return http.fetch(choice.urls.single()) { save(it) }
+        return gallery(choice.urls, choice.title)
+    }
+
+    suspend fun chapter(book: Chapter): String = gallery(book.images, book.title, book)
+
+    private suspend fun gallery(images: List<HttpUrl>, title: String, chapter: Chapter? = null): String {
+        require(images.size in 1..500)
         ZipOutputStream(target.outputStream().buffered()).use { zip ->
             zip.setLevel(0)
-            choice.urls.forEachIndexed { index, link ->
-                http.fetch(link) { image(zip, it, index + 1, choice.urls.size) }
+            images.forEachIndexed { index, link ->
+                http.fetch(link, chapter) { image(zip, it, index + 1, images.size) }
             }
         }
-        return choice.title
+        return title
     }
 }

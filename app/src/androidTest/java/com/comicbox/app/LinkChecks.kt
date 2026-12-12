@@ -4,6 +4,11 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import com.comicbox.app.ui.library.configureReader
 import com.comicbox.app.data.*
 import kotlinx.coroutines.*
 import okhttp3.*
@@ -22,7 +27,7 @@ class LinkChecks : Instrumentation() {
     override fun onStart() {
         val result = Bundle()
         val status = try {
-            runBlocking { withTimeout(20000) { checks(result) } }
+            runBlocking { withTimeout(60000) { checks(result) } }
             Activity.RESULT_OK
         } catch (e: Throwable) {
             result.putString("failure", e.stackTraceToString())
@@ -123,5 +128,82 @@ class LinkChecks : Instrumentation() {
             check(directory.list().orEmpty().toSet() == before)
         }
         result.putBoolean("cancel_during_copy", true)
+        val chapter = readerChecks(result)
+        val saved = repo.prepareImport { file -> ComicDownload(file, fake) {}.chapter(chapter) }
+        try {
+            check(saved.comic.originalCount == 2 && saved.comic.title == "Chapter")
+            check(requests.takeLast(2) == listOf("/2.png", "/1.png"))
+        } finally { repo.discard(saved) }
+        result.putBoolean("chapter_to_import", true)
+    }
+
+    private suspend fun readerChecks(result: Bundle): Chapter = withContext(Dispatchers.Main) {
+        val view = WebView(targetContext)
+        try {
+            view.configureReader()
+            view.settings.blockNetworkImage = true
+            view.layout(0, 0, 480, 800)
+            view.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                    val html = when (request.url.path) {
+                        "/demo/vol1/1" -> """
+                            <title>Chapter</title><script>
+                            const rm_h = { readerInit: function () {} };
+                            rm_h.readerInit({chapterInfo: true, pages:[
+                               ['','//img.example.org','/2.png',400,800],
+                               ['//img.example.org','','/1.png',400,800]
+                            ]});
+                            </script><img src="/logo.png">
+                        """
+                        "/scroll" -> """
+                            <header><img src="/ad.png" width=400 height=300></header>
+                            <div id="reader"><img data-src="/a?id=2"><img data-src="/a?id=2"></div>
+                            <script>setTimeout(function() {
+                              document.getElementById('reader').innerHTML += '<img data-src="https://cdn.example.org/b.jpg">';
+                            },500)</script>
+                        """
+                        "/lazy" -> """
+                            <!doctype html><div id="reader" style="height:300px;overflow:auto">
+                              <div style="height:900px"><img data-src="/a.jpg"></div>
+                            </div>
+                            <script>
+                              const reader = document.getElementById("reader");
+                              reader.onscroll = function() {
+                                if (reader.scrollTop > 400) {
+                                  reader.onscroll = null;
+                                  reader.firstElementChild.innerHTML += '<img data-src="/b.jpg">';
+                                }
+                              };
+                            </script>
+                        """
+                        "/first" -> """<div id="comic"><img data-src="1.png"></div><a href="/second" rel="next">Next</a>"""
+                        "/second" -> """<div id="comic"><img data-src="2.png"></div><a href="/first" rel="next">Next</a>"""
+                        else -> ""
+                    }
+                    return WebResourceResponse("text/html", "utf-8", html.byteInputStream())
+                }
+            }
+            suspend fun loadPage(url: String): Chapter {
+                view.loadUrl(url)
+                withTimeout(6000) {
+                    do { delay(100) } while (view.progress < 100 || view.url != url)
+                }
+                return view.collectChapter(true) {}
+            }
+            val indexed = loadPage("https://1.readmanga.example/demo/vol1/1?mtr=true#page")
+            check(indexed.images.map { it.toString() } == listOf("https://img.example.org/2.png", "https://img.example.org/1.png"))
+            check(indexed.origin == "https://1.readmanga.example/")
+            result.putBoolean("reader_index_in_order", true)
+            val dynamic = loadPage("https://example.org/scroll")
+            check(dynamic.images.map { it.toString() } == listOf("https://example.org/a?id=2", "https://cdn.example.org/b.jpg"))
+            result.putBoolean("dynamic_images_and_deduplication", true)
+            val lazy = loadPage("https://example.org/lazy")
+            check(lazy.images.map { it.encodedPath } == listOf("/a.jpg", "/b.jpg"))
+            result.putBoolean("scroll_loads_more_images", true)
+            val paged = loadPage("https://example.org/first")
+            check(paged.images.map { it.encodedPath } == listOf("/1.png", "/2.png"))
+            result.putBoolean("pagination_cycle_stops", true)
+            indexed
+        } finally { view.destroy() }
     }
 }

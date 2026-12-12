@@ -22,6 +22,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.comicbox.app.ui.library.AboutScreen
 import com.comicbox.app.ui.library.LibraryScreen
 import com.comicbox.app.ui.library.LinkDialog
+import com.comicbox.app.ui.library.ChapterScreen
 import com.comicbox.app.ui.photos.PhotoZipScreen
 import com.comicbox.app.ui.reader.BookScreen
 import com.comicbox.app.ui.theme.ComicBoxTheme
@@ -56,7 +57,7 @@ private fun ComicBoxApp(shared: String?, consumeShare: () -> Unit, model: ComicV
     val comics by model.comics.collectAsStateWithLifecycle()
     var about by rememberSaveable { mutableStateOf(false) }
     var photosOpen by rememberSaveable { mutableStateOf(false) }
-    val canReceive = !model.busy && model.session == null && !about && !photosOpen
+    val canReceive = !model.busy && model.session == null && !about && !photosOpen && model.chapterAddress == null
     LaunchedEffect(shared, canReceive) {
         if (shared != null && canReceive) {
             model.editLink(shared)
@@ -101,6 +102,7 @@ private fun ComicBoxApp(shared: String?, consumeShare: () -> Unit, model: ComicV
     Box(Modifier.fillMaxSize()) {
         Surface(Modifier.fillMaxSize()) {
             when {
+                model.chapterAddress != null -> ChapterScreen(checkNotNull(model.chapterAddress), model::closeWebsite, model::importLink)
                 about -> AboutScreen(model.rememberPage, model::changeRememberPage, onBack = { about = false })
                 photosOpen -> PhotoZipScreen(model.photos, !model.busy,
                     onBack = { photosOpen = false; model.clearPhotos() },
@@ -168,7 +170,7 @@ private fun ComicBoxApp(shared: String?, consumeShare: () -> Unit, model: ComicV
                 }
             )
         }
-        if (model.linkText != null) {
+        if (model.linkText != null && model.chapterAddress == null) {
             LinkDialog(model)
         } else if (model.busy) {
             androidx.compose.ui.window.Dialog(onDismissRequest = {}) {

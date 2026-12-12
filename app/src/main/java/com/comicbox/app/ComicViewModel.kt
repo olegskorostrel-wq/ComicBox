@@ -89,6 +89,14 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
     // Keep potentially signed URLs in memory only, including during rotation.
     var linkText by mutableStateOf<String?>(null)
         private set
+    var chapterAddress by mutableStateOf<String?>(null)
+        private set
+    fun openWebsite() {
+        val url = linkText?.bookUrl()
+        if (url == null) linkError = R.string.link_invalid
+        else chapterAddress = linkText?.trim()
+    }
+    fun closeWebsite() { chapterAddress = null }
     var linkError by mutableStateOf<Int?>(null)
         private set
     var transfer by mutableStateOf<Transfer?>(null)
@@ -110,9 +118,10 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun chooseLink(choice: LinkChoice) { selection?.complete(choice) }
 
-    fun importLink() {
+    fun importLink(chapter: Chapter? = null) {
         val url = linkText ?: return
         if (busy || session != null) return
+        closeWebsite()
         busy = true
         linkError = null
         transfer = Transfer()
@@ -124,7 +133,7 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
                     val downloader = ComicDownload(file) { status ->
                         withContext(Dispatchers.Main) { transfer = status }
                     }
-                    val title = downloader.download(url) { options ->
+                    val title = if (chapter != null) downloader.chapter(chapter) else downloader.download(url) { options ->
                         withContext(Dispatchers.Main) {
                             val answer = CompletableDeferred<LinkChoice>()
                             selection = answer

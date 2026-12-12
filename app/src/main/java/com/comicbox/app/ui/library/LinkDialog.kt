@@ -65,13 +65,16 @@ fun LinkDialog(model: ComicViewModel) {
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                             isError = model.linkError != null)
                         model.linkError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+                        Button(onClick = model::openWebsite, enabled = value.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(R.string.chapter_open))
+                        }
                     }
                 }
             }
         },
         confirmButton = {
             if (transfer == null) {
-                Button(onClick = model::importLink, enabled = value.isNotBlank()) { Text(stringResource(R.string.link_get)) }
+                TextButton(onClick = { model.importLink() }, enabled = value.isNotBlank()) { Text(stringResource(R.string.link_get)) }
             }
         },
         dismissButton = { TextButton(onClick = model::cancelLink) { Text(stringResource(R.string.cancel)) } }
