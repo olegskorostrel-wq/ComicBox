@@ -6,6 +6,17 @@
     <string name="link_open">По ссылке</string>
     <string name="link_get">Скачать файл</string>
     <string name="chapter_open">Открыть комикс</string>
+    <string name="add_chapter">Добавить главу</string>
+    <string name="chapter_added">Глава добавлена в конец книги</string>
+    <string name="chapter_destination">В книгу «%1$s»</string>
+    <string name="append_hint">Вставь ссылку на следующую главу или выбери файл с телефона.</string>
+    <string name="chapter_file">Файл ZIP, CBZ или PDF</string>
+    <string name="chapter_photos">Из галереи</string>
+    <string name="append_preview">В конец книги «%1$s». Отметь страницы, которые нужно пропустить.</string>
+    <string name="append_selected">Добавить главу (%1$d стр.)</string>
+    <string name="chapters_list">Главы</string>
+    <string name="part_number">Глава %1$d</string>
+    <string name="part_pages">Страницы %1$d–%2$d</string>
     <string name="chapter_scan">Собрать главу</string>
     <string name="chapter_follow">Листать по ссылке «Далее»</string>
     <string name="chapter_start">Открой начало главы. Для длинной ленты хватит прокрутки. Если каждая страница открывается отдельно, включи перелистывание.</string>
@@ -69,7 +80,7 @@
     <string name="rename_failed">Не удалось изменить название.</string>
     <string name="delete_book">Удалить</string>
     <string name="delete_confirm_title">Удалить книгу?</string>
-    <string name="delete_confirm_message">«%1$s» будет удалена из ComicBox вместе с обложкой и прогрессом. Исходный ZIP/PDF останется в памяти устройства.</string>
+    <string name="delete_confirm_message">Из ComicBox будут удалены «%1$s», все её главы, обложка и прогресс. Файлы вне приложения сохранятся.</string>
     <string name="book_deleted">Книга удалена из ComicBox</string>
     <string name="delete_failed">Не удалось полностью удалить книгу. Попробуй ещё раз.</string>
     <string name="save">Сохранить</string>

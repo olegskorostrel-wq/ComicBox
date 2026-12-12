@@ -30,7 +30,7 @@ import com.comicbox.app.data.ProgressMode
 @Composable
 fun LibraryScreen(
     comics: List<Comic>, repository: ComicRepository, enabled: Boolean, onLink: () -> Unit,
-    onImport: () -> Unit, onOpen: (Comic) -> Unit, onGalleryCover: (Comic) -> Unit,
+    onImport: () -> Unit, onAddChapter: (Comic) -> Unit, onOpen: (Comic) -> Unit, onGalleryCover: (Comic) -> Unit,
     onPageCover: (Comic) -> Unit, onResetCover: (Comic) -> Unit,
     onRename: (Comic, String) -> Unit, onDelete: (Comic) -> Unit, onAbout: () -> Unit,
     onEditPages: (Comic) -> Unit, onExport: (Comic) -> Unit, onPhotos: () -> Unit,
@@ -99,6 +99,10 @@ fun LibraryScreen(
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text(comic.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Button(onClick = { menuId = null; onAddChapter(comic) }, enabled = enabled,
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                        Text(stringResource(R.string.add_chapter))
+                    }
                     TextButton(onClick = { menuId = null; newTitle = comic.title; renameId = comic.id }) {
                         Text(stringResource(R.string.rename_book))
                     }

@@ -35,30 +35,36 @@ object PhotoZip {
         val resolver = context.contentResolver
         try {
             val output = resolver.openOutputStream(destination, "wt") ?: throw IOException("Cannot open destination")
-            ZipOutputStream(output.buffered(64 * 1024)).use { zip ->
-                // Images are already compressed: copy original bytes, without decoding or recompressing pixels.
-                zip.setLevel(0)
-                val buffer = ByteArray(64 * 1024)
-                photos.forEachIndexed { index, photo ->
-                    currentCoroutineContext().ensureActive()
-                    val safeName = photo.name.map { if (it in "/\\:*?\"<>|" || it.code < 32) '_' else it }.joinToString("")
-                    zip.putNextEntry(ZipEntry("${(index + 1).toString().padStart(6, '0')}_$safeName"))
-                    (resolver.openInputStream(photo.uri) ?: throw IOException("Cannot open photo")).use { input ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            zip.write(buffer, 0, count)
-                        }
-                    }
-                    zip.closeEntry()
-                    progress(index + 1)
-                }
-            }
+            writeTo(context, photos, output, progress)
         } catch (error: Exception) {
             // Only remove the newly created incomplete archive; selected originals are never modified.
             runCatching { DocumentsContract.deleteDocument(resolver, destination) }
             throw error
+        }
+    }
+
+    internal suspend fun writeTo(context: Context, photos: List<SelectedPhoto>, output: java.io.OutputStream,
+        progress: suspend (Int) -> Unit) {
+        val resolver = context.contentResolver
+        ZipOutputStream(output.buffered(64 * 1024)).use { zip ->
+            // Images are already compressed: copy original bytes, without decoding or recompressing pixels.
+            zip.setLevel(0)
+            val buffer = ByteArray(64 * 1024)
+            photos.forEachIndexed { index, photo ->
+                currentCoroutineContext().ensureActive()
+                val safeName = photo.name.map { if (it in "/\\:*?\"<>|" || it.code < 32) '_' else it }.joinToString("")
+                zip.putNextEntry(ZipEntry("${(index + 1).toString().padStart(6, '0')}_$safeName"))
+                (resolver.openInputStream(photo.uri) ?: throw IOException("Cannot open photo")).use { input ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        zip.write(buffer, 0, count)
+                    }
+                }
+                zip.closeEntry()
+                progress(index + 1)
+            }
         }
     }
 }

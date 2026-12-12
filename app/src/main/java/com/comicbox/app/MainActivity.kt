@@ -73,6 +73,14 @@ private fun ComicBoxApp(shared: String?, consumeShare: () -> Unit, model: ComicV
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
         if (it.isNotEmpty()) model.importBooks(it)
     }
+    val chapterFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.addChapterFile(uri)
+    }
+    val chapterPhotos = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) model.addChapterPhotos(uris)
+    }
+    val bookTypes = arrayOf("application/zip", "application/x-cbz", "application/vnd.comicbook+zip",
+        "application/pdf", "application/octet-stream")
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val id = galleryId
         galleryId = null
@@ -117,8 +125,7 @@ private fun ComicBoxApp(shared: String?, consumeShare: () -> Unit, model: ComicV
                 else -> LibraryScreen(
                     comics = comics, repository = model.repository, enabled = !model.busy,
                     onLink = { model.editLink("") },
-                    onImport = { importer.launch(arrayOf("application/zip", "application/x-cbz",
-                        "application/vnd.comicbook+zip", "application/pdf", "application/octet-stream")) },
+                    onImport = { importer.launch(bookTypes) }, onAddChapter = model::addChapter,
                     onOpen = { model.open(it, BookMode.READER) },
                     onGalleryCover = { galleryId = it.id; gallery.launch(arrayOf("image/*")) },
                     onPageCover = { model.open(it, BookMode.COVER) },
@@ -171,7 +178,8 @@ private fun ComicBoxApp(shared: String?, consumeShare: () -> Unit, model: ComicV
             )
         }
         if (model.linkText != null && model.chapterAddress == null) {
-            LinkDialog(model)
+            LinkDialog(model, onFile = { chapterFile.launch(bookTypes) },
+                onPhotos = { chapterPhotos.launch(arrayOf("image/jpeg", "image/png", "image/webp")) })
         } else if (model.busy) {
             androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
                 Surface(shape = MaterialTheme.shapes.large) {

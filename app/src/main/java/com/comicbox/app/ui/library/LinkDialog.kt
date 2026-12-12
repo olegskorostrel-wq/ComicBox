@@ -17,21 +17,27 @@ import com.comicbox.app.ComicViewModel
 import com.comicbox.app.R
 
 @Composable
-fun LinkDialog(model: ComicViewModel) {
+fun LinkDialog(model: ComicViewModel, onFile: () -> Unit, onPhotos: () -> Unit) {
     val context = LocalContext.current
     val transfer = model.transfer
     val options = model.choices
+    val target = model.appendTarget
     val value = model.linkText ?: return
     AlertDialog(
         onDismissRequest = { if (!model.busy) model.cancelLink() },
         title = { Text(stringResource(when {
             options.isNotEmpty() -> R.string.link_select
             transfer != null -> R.string.link_loading
+            target != null -> R.string.add_chapter
             else -> R.string.link_open
         })) },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (target != null) {
+                    Text(stringResource(R.string.chapter_destination, target.title), maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                }
                 when {
                     options.isNotEmpty() -> {
                         Text(stringResource(R.string.link_select_hint))
@@ -58,7 +64,7 @@ fun LinkDialog(model: ComicViewModel) {
                         }
                     }
                     else -> {
-                        Text(stringResource(R.string.link_hint))
+                        Text(stringResource(if (target != null) R.string.append_hint else R.string.link_hint))
                         OutlinedTextField(value, { model.editLink(it) }, modifier = Modifier.fillMaxWidth(),
                             label = { Text(stringResource(R.string.link_address)) },
                             placeholder = { Text("https://…") }, maxLines = 3,
@@ -67,6 +73,15 @@ fun LinkDialog(model: ComicViewModel) {
                         model.linkError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
                         Button(onClick = model::openWebsite, enabled = value.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
                             Text(stringResource(R.string.chapter_open))
+                        }
+                        if (target != null) {
+                            HorizontalDivider()
+                            OutlinedButton(onClick = onFile, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.chapter_file))
+                            }
+                            OutlinedButton(onClick = onPhotos, modifier = Modifier.fillMaxWidth()) {
+                                Text(stringResource(R.string.chapter_photos))
+                            }
                         }
                     }
                 }

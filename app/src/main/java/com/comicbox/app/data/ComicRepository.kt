@@ -40,6 +40,15 @@ class ComicRepository(private val context: Context) {
             if (dao.getById(id) == null) trash.deleteRecursively()
             else if (!original.exists()) check(trash.renameTo(original))
         }
+        // A crash between moving a chapter and committing Room leaves an unused tail.
+        root.listFiles()?.filter { isUuid(it.name) }?.forEach { folder ->
+            val candidates = folder.listFiles()?.filter { it.isDirectory && chapterStart(it) != null }.orEmpty()
+            if (candidates.isNotEmpty()) {
+                val comic = dao.getById(folder.name) ?: return@forEach
+                candidates.filter { chapterStart(it)!! >= comic.originalCount && File(it, "chapter.json").isFile }
+                    .forEach { it.deleteRecursively() }
+            }
+        }
     }
     val comics = flow { recovered.await(); emitAll(dao.observeAll()) }
     private fun isUuid(value: String) = runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
@@ -51,6 +60,7 @@ class ComicRepository(private val context: Context) {
     }
     fun directory(comic: Comic) = File(root, comic.id)
     fun book(comic: Comic) = File(directory(comic), comic.fileName)
+    suspend fun openBook(comic: Comic) = BookPages.open(book(comic), comic.isPdf, comic.originalCount)
     fun cover(comic: Comic) = File(directory(comic), "thumb.jpg")
 
     suspend fun progress(id: String, position: Int, expectedPages: List<Int>) {
@@ -142,6 +152,38 @@ class ComicRepository(private val context: Context) {
 
     suspend fun discard(pending: PendingImport) = withContext(Dispatchers.IO) { pending.directory.deleteRecursively(); Unit }
 
+    suspend fun append(id: String, pending: PendingImport, selected: List<Int>) = withContext(Dispatchers.IO) {
+        recovered.await()
+        val extra = pending.comic
+        require(selected.isNotEmpty() && selected == selected.distinct().sorted() &&
+            selected.all { it in 0 until extra.originalCount })
+        val source = BookPages.open(File(pending.directory, extra.fileName), extra.isPdf)
+        try {
+            check(source.count == extra.originalCount)
+            source.image(selected.first(), 200)
+        } finally { source.close() }
+        val metadata = org.json.JSONObject().put("title", extra.title.take(150))
+            .put("count", extra.originalCount).put("pdf", extra.isPdf)
+        File(pending.directory, "chapter.json").writeText(metadata.toString())
+        covers.withLock {
+            val current = checkNotNull(dao.getById(id))
+            val start = current.originalCount
+            val total = Math.addExact(start, extra.originalCount)
+            val pages = current.pageMap + selected.map { start + it }
+            val destination = File(directory(current), "chapter-$start")
+            check(!destination.exists() && book(current).isFile)
+            coroutineContext.ensureActive()
+            withContext(NonCancellable) {
+                check(pending.directory.renameTo(destination))
+                try { check(dao.appendPages(id, start, total, pages) == 1) }
+                catch (error: Throwable) {
+                    if (!destination.renameTo(pending.directory)) error.addSuppressed(IllegalStateException("Chapter rollback failed"))
+                    throw error
+                }
+            }
+        }
+    }
+
     suspend fun commit(pending: PendingImport, pageMap: List<Int>): Comic = withContext(Dispatchers.IO) {
         require(pageMap.isNotEmpty() && pageMap.all { it in 0 until pending.comic.originalCount })
         val comic = pending.comic.copy(pageMap = pageMap, coverVersion = System.currentTimeMillis())
@@ -167,7 +209,7 @@ class ComicRepository(private val context: Context) {
     }
 
     suspend fun pageCover(comic: Comic, index: Int, custom: Boolean = true) {
-        val pages = BookPages.open(book(comic), comic.isPdf)
+        val pages = openBook(comic)
         try {
             val bitmap = pages.image(index, 1000)
             replaceCover(comic, bitmap, custom)
@@ -204,7 +246,7 @@ class ComicRepository(private val context: Context) {
                 ?: pageMap.indexOfFirst { it > original }.takeIf { it >= 0 } ?: pageMap.lastIndex
             val changeCover = !current.customCover && pageMap.first() != current.pageMap.first()
             val previous = if (changeCover) cover(current).readBytes() else null
-            val pages = if (changeCover) BookPages.open(book(current), current.isPdf) else null
+            val pages = if (changeCover) openBook(current) else null
             val bitmap = try { pages?.image(pageMap.first(), 1000) } finally { pages?.close() }
             try {
                 withContext(NonCancellable) {
@@ -229,7 +271,7 @@ class ComicRepository(private val context: Context) {
         var temporary: File? = null
         try {
             val staged = File.createTempFile("comic-export-", ".cbz", context.cacheDir).also { temporary = it }
-            val pages = BookPages.open(book(comic), comic.isPdf)
+            val pages = openBook(comic)
             try { pages.export(comic.pageMap, staged) } finally { pages.close() }
             requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { output ->
                 staged.inputStream().use { input ->

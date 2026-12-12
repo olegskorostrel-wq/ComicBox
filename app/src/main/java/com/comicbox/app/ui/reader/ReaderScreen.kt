@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.graphics.Color
@@ -61,7 +62,10 @@ fun BookScreen(
     onSavePages: (Set<Int>) -> Unit
 ) {
     var excluded by rememberSaveable(session.comic.id, session.mode) {
-        mutableStateOf(if (session.mode == BookMode.EDIT_PAGES) (0 until session.pages.count).filterNot { it in session.comic.pageMap } else emptyList<Int>())
+        mutableStateOf(if (session.mode == BookMode.EDIT_PAGES) {
+            val visible = session.comic.pageMap.toHashSet()
+            (0 until session.pages.count).filterNot { it in visible }
+        } else emptyList<Int>())
     }
     val isReader = session.mode == BookMode.READER
     val isEdit = session.mode == BookMode.EDIT_PAGES
@@ -72,7 +76,8 @@ fun BookScreen(
     }
     fun savePages(selection: Set<Int>) { if (isEdit) onSavePages(selection) else onSave(selection) }
     Scaffold(topBar = {
-        TopAppBar(title = { Text(if (isEdit) stringResource(R.string.edit_pages) else if (isTrim) stringResource(R.string.trim_title)
+        TopAppBar(title = { Text(if (session.target != null) stringResource(R.string.add_chapter)
+            else if (isEdit) stringResource(R.string.edit_pages) else if (isTrim) stringResource(R.string.trim_title)
             else if (isReader) session.comic.title else stringResource(R.string.cover_from_book)) },
             navigationIcon = { TextButton(onClick = onBack, enabled = !busy) { Text(stringResource(R.string.back)) } })
     }, bottomBar = {
@@ -80,9 +85,12 @@ fun BookScreen(
             Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(stringResource(R.string.pages_remaining, session.pages.count - excluded.size, session.pages.count))
                 Button(onClick = { savePages(excluded.toSet()) }, enabled = !busy && excluded.size < session.pages.count) {
-                    Text(stringResource(R.string.save_without_selected))
+                    Text(if (session.target != null) stringResource(R.string.append_selected, session.pages.count - excluded.size)
+                        else stringResource(R.string.save_without_selected))
                 }
-                TextButton(onClick = { savePages(emptySet()) }, enabled = !busy) { Text(stringResource(R.string.keep_all)) }
+                if (session.target == null) {
+                    TextButton(onClick = { savePages(emptySet()) }, enabled = !busy) { Text(stringResource(R.string.keep_all)) }
+                }
             }
         }
     }) { padding ->
@@ -90,7 +98,9 @@ fun BookScreen(
             ReaderContent(session, Modifier.fillMaxSize().padding(padding), onProgress, onBack)
         } else {
             Column(Modifier.fillMaxSize().padding(padding)) {
-                Text(stringResource(if (isEdit) R.string.edit_pages_hint else if (isTrim) R.string.trim_hint else R.string.cover_page_hint), Modifier.padding(12.dp))
+                Text(if (session.target != null) stringResource(R.string.append_preview, session.target.title)
+                    else stringResource(if (isEdit) R.string.edit_pages_hint else if (isTrim) R.string.trim_hint else R.string.cover_page_hint),
+                    Modifier.padding(12.dp), maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 LazyVerticalGrid(GridCells.Fixed(4), contentPadding = PaddingValues(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items((0 until session.pages.count).toList(), key = { it }) { index ->
@@ -118,6 +128,7 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var resetZoom by remember { mutableIntStateOf(0) }
     var showJump by rememberSaveable { mutableStateOf(false) }
+    var showChapters by rememberSaveable { mutableStateOf(false) }
     var pageInput by rememberSaveable { mutableStateOf("") }
     var sliderValue by remember { mutableFloatStateOf(pager.currentPage + 1f) }
     var dragging by remember { mutableStateOf(false) }
@@ -127,8 +138,8 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
     LaunchedEffect(pager.currentPage, panels) {
         if (panels) thumbnails.scrollToItem(pager.currentPage)
     }
-    LaunchedEffect(panels, interaction, dragging, showJump) {
-        if (panels && !dragging && !showJump) { delay(3000); panels = false }
+    LaunchedEffect(panels, interaction, dragging, showJump, showChapters) {
+        if (panels && !dragging && !showJump && !showChapters) { delay(3000); panels = false }
     }
     val configuration = LocalConfiguration.current
     val pageSize = (maxOf(configuration.screenWidthDp, configuration.screenHeightDp) * LocalDensity.current.density).roundToInt().coerceIn(600, 4000)
@@ -183,6 +194,9 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
             Row(Modifier.fillMaxWidth().background(Color(0xCC121212)).statusBarsPadding().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onBack) { Text(stringResource(R.string.back)) }
                 Text(session.comic.title, maxLines = 1, modifier = Modifier.weight(1f), overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                if (session.pages.parts.size > 1) {
+                    TextButton(onClick = { showChapters = true }) { Text(stringResource(R.string.chapters_list)) }
+                }
             }
         }
         AnimatedVisibility(panels, Modifier.align(Alignment.BottomCenter)) {
@@ -210,6 +224,34 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
             }
         }
     }
+    }
+    if (showChapters) {
+        val map = session.comic.pageMap
+        val parts = session.pages.parts
+        val active = parts.indexOfLast { it.start <= map[pager.currentPage] }.coerceAtLeast(0)
+        val list = rememberLazyListState(initialFirstVisibleItemIndex = active)
+        AlertDialog(onDismissRequest = { showChapters = false },
+            title = { Text(stringResource(R.string.chapters_list)) },
+            text = {
+                LazyColumn(state = list, modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
+                    items(parts.size) { index ->
+                        val part = parts[index]
+                        val first = map.binarySearch(part.start).let { if (it < 0) it.inv() else it }
+                        val end = map.binarySearch(part.start + part.count).let { if (it < 0) it.inv() else it }
+                        if (first < end) {
+                            Column(Modifier.fillMaxWidth().clickable { showChapters = false; jump(first) }.padding(vertical = 12.dp)) {
+                                Text(stringResource(R.string.part_number, index + 1), style = MaterialTheme.typography.titleMedium,
+                                    color = if (index == active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                                if (part.title.isNotBlank()) Text(part.title, maxLines = 2,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                Text(stringResource(R.string.part_pages, first + 1, end), style = MaterialTheme.typography.bodySmall)
+                            }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showChapters = false }) { Text(stringResource(R.string.close)) } })
     }
     if (showJump) {
         val target = pageInput.toIntOrNull()

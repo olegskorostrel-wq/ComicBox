@@ -25,7 +25,8 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 enum class BookMode { TRIM, READER, COVER, EDIT_PAGES }
-data class BookSession(val comic: Comic, val pages: BookPages, val mode: BookMode)
+data class AppendTarget(val id: String, val title: String)
+data class BookSession(val comic: Comic, val pages: BookPages, val mode: BookMode, val target: AppendTarget? = null)
 
 class ComicViewModel(application: Application) : AndroidViewModel(application) {
     private val progressWrites = Mutex()
@@ -89,6 +90,13 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
     // Keep potentially signed URLs in memory only, including during rotation.
     var linkText by mutableStateOf<String?>(null)
         private set
+    var appendTarget by mutableStateOf<AppendTarget?>(null)
+        private set
+    fun addChapter(comic: Comic) {
+        if (busy || session != null) return
+        appendTarget = AppendTarget(comic.id, comic.title)
+        editLink("")
+    }
     var chapterAddress by mutableStateOf<String?>(null)
         private set
     fun openWebsite() {
@@ -108,6 +116,7 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun editLink(value: String?) {
         if (busy) return
+        if (value == null) appendTarget = null
         linkText = value?.take(8193)
         linkError = null
     }
@@ -120,6 +129,55 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importLink(chapter: Chapter? = null) {
         val url = linkText ?: return
+        prepareSelection(R.string.link_network) { ready ->
+            repository.prepareImport { file ->
+                val downloader = ComicDownload(file) { status ->
+                    withContext(Dispatchers.Main) { transfer = status }
+                }
+                val title = if (chapter != null) downloader.chapter(chapter) else downloader.download(url) { options ->
+                    withContext(Dispatchers.Main) {
+                        val answer = CompletableDeferred<LinkChoice>()
+                        selection = answer
+                        choices = options
+                        try { answer.await() }
+                        finally { choices = emptyList(); selection = null }
+                    }
+                }
+                ready()
+                title
+            }
+        }
+    }
+
+    fun addChapterFile(uri: Uri) {
+        if (appendTarget != null) prepareSelection(R.string.import_failed) { repository.prepare(uri) }
+    }
+
+    fun addChapterPhotos(uris: List<Uri>) {
+        if (appendTarget == null || uris.isEmpty()) return
+        prepareSelection(R.string.photos_add_failed) {
+            val context = getApplication<Application>()
+            repository.prepareImport { file ->
+                val images = PhotoZip.describe(context, uris).mapIndexed { index, photo ->
+                    val extension = when (context.contentResolver.getType(photo.uri)) {
+                        "image/jpeg" -> "jpg"
+                        "image/webp" -> "webp"
+                        "image/png" -> "png"
+                        else -> (if ('.' in photo.name) photo.name else photo.uri.lastPathSegment.orEmpty())
+                            .substringAfterLast('.', "").lowercase()
+                    }
+                    require(extension in setOf("jpg", "jpeg", "webp", "png"))
+                    photo.copy(name = "${index + 1}.$extension")
+                }
+                PhotoZip.writeTo(context, images, file.outputStream()) { done ->
+                    withContext(Dispatchers.Main) { transfer = Transfer(page = done, pages = images.size) }
+                }
+                context.getString(R.string.chapter_photos)
+            }
+        }
+    }
+
+    private fun prepareSelection(initialError: Int, prepare: suspend (() -> Unit) -> PendingImport) {
         if (busy || session != null) return
         closeWebsite()
         busy = true
@@ -127,25 +185,10 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
         transfer = Transfer()
         download = viewModelScope.launch {
             var prepared: PendingImport? = null
-            var failure = R.string.link_network
+            var failure = initialError
             try {
-                prepared = repository.prepareImport { file ->
-                    val downloader = ComicDownload(file) { status ->
-                        withContext(Dispatchers.Main) { transfer = status }
-                    }
-                    val title = if (chapter != null) downloader.chapter(chapter) else downloader.download(url) { options ->
-                        withContext(Dispatchers.Main) {
-                            val answer = CompletableDeferred<LinkChoice>()
-                            selection = answer
-                            choices = options
-                            try { answer.await() }
-                            finally { choices = emptyList(); selection = null }
-                        }
-                    }
-                    failure = R.string.import_failed
-                    title
-                }
-                showImport(prepared)
+                prepared = prepare { failure = R.string.import_failed }
+                showImport(prepared, appendTarget)
                 prepared = null
                 linkText = null
             } catch (error: CancellationException) {
@@ -156,16 +199,17 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
                 else linkError = (error as? DownloadFailure)?.messageId ?: failure
             } finally {
                 withContext(NonCancellable) { prepared?.let { repository.discard(it) } }
+                if (linkText == null) appendTarget = null
                 transfer = null
                 busy = false
             }
         }
     }
 
-    private suspend fun showImport(prepared: PendingImport) {
+    private suspend fun showImport(prepared: PendingImport, target: AppendTarget? = null) {
         val pages = BookPages.open(File(prepared.directory, prepared.comic.fileName), prepared.comic.isPdf)
         pending = prepared
-        session = BookSession(prepared.comic, pages, BookMode.TRIM)
+        session = BookSession(prepared.comic, pages, BookMode.TRIM, target)
     }
 
     private fun operation(failure: Int, block: suspend () -> Unit) {
@@ -206,15 +250,17 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
         val current = pending ?: return@operation
         val map = current.comic.pageMap.filterNot { it in excluded }
         if (map.isEmpty()) return@operation
-        repository.commit(current, map)
+        val target = session?.target
+        if (target == null) repository.commit(current, map)
+        else repository.append(target.id, current, map)
         session?.pages?.close()
         session = null
         pending = null
-        messages.send(R.string.import_saved)
+        messages.send(if (target == null) R.string.import_saved else R.string.chapter_added)
         prepareNext()
     }
     fun open(comic: Comic, mode: BookMode) = operation(R.string.open_failed) {
-        val pages = BookPages.open(repository.book(comic), comic.isPdf)
+        val pages = repository.openBook(comic)
         var transferred = false
         try {
             if (mode == BookMode.READER) repository.dao.updateOpened(comic.id, System.currentTimeMillis())

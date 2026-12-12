@@ -49,8 +49,85 @@ private val NATURAL = Comparator<String> { a, b ->
     (ca.length - i) - (cb.length - j)
 }
 
-/** One archive/renderer per open screen. Rendering and closing share the same lock. */
-class BookPages private constructor(
+data class BookPart(val start: Int, val count: Int, val title: String, internal val file: File, internal val pdf: Boolean)
+
+internal fun chapterStart(folder: File): Int? {
+    val start = folder.name.removePrefix("chapter-").toIntOrNull() ?: return null
+    return start.takeIf { it > 0 && folder.name == "chapter-$it" }
+}
+
+/** Global page numbers stay stable. Keep only the active archive or PDF renderer open. */
+class BookPages private constructor(val parts: List<BookPart>, initial: PageSource) {
+    val count = parts.last().let { it.start + it.count }
+    private val lock = Mutex()
+    private var active = parts.first()
+    private var source: PageSource? = initial
+    private var closed = false
+
+    private suspend fun <T> page(index: Int, use: suspend (PageSource, Int) -> T): T = lock.withLock {
+        check(!closed)
+        require(index in 0 until count)
+        if (index !in active.start until active.start + active.count || source == null) {
+            val part = parts.last { it.start <= index }
+            source?.close()
+            source = null
+            val next = PageSource.open(part.file, part.pdf)
+            if (next.count != part.count) {
+                next.close()
+                error("Unexpected chapter length")
+            }
+            active = part
+            source = next
+        }
+        use(checkNotNull(source), index - active.start)
+    }
+
+    suspend fun image(index: Int, size: Int, shortSide: Boolean = false): Bitmap =
+        page(index) { source, local -> source.image(local, size, shortSide) }
+
+    suspend fun export(pageMap: List<Int>, destination: File) = withContext(Dispatchers.IO) {
+        require(pageMap.isNotEmpty() && pageMap.distinct().size == pageMap.size && pageMap.all { it in 0 until count })
+        ZipOutputStream(destination.outputStream().buffered()).use { output ->
+            output.setMethod(ZipOutputStream.DEFLATED)
+            pageMap.forEachIndexed { position, original ->
+                coroutineContext.ensureActive()
+                page(original) { source, local -> source.writePage(local, position, output) }
+            }
+        }
+    }
+
+    suspend fun close() = withContext(NonCancellable) {
+        lock.withLock { closed = true; source?.close(); source = null }
+    }
+
+    companion object {
+        suspend fun open(file: File, isPdf: Boolean, total: Int? = null): BookPages {
+            val initial = PageSource.open(file, isPdf)
+            try {
+                return withContext(Dispatchers.IO) {
+                    val parts = mutableListOf(BookPart(0, initial.count, "", file, isPdf))
+                    var end = initial.count
+                    while (total != null && end < total) {
+                        coroutineContext.ensureActive()
+                        val dir = File(file.parentFile, "chapter-$end")
+                        val meta = org.json.JSONObject(File(dir, "chapter.json").readText())
+                        val length = meta.getInt("count")
+                        require(length in 1..(total - end))
+                        val pdf = meta.getBoolean("pdf")
+                        val data = File(dir, if (pdf) "book.pdf" else "book.zip")
+                        check(data.isFile)
+                        parts.add(BookPart(end, length, meta.optString("title"), data, pdf))
+                        end += length
+                    }
+                    require(total == null || end == total)
+                    BookPages(parts, initial)
+                }
+            } catch (error: Throwable) { initial.close(); throw error }
+        }
+    }
+}
+
+private class PageSource private constructor(
     private val zip: ZipFile?, private val pdf: PdfRenderer?, private val names: List<String>
 ) {
     private val lock = Mutex()
@@ -95,38 +172,30 @@ class BookPages private constructor(
         }
     }
 
-    /** Export only visible pages; archive image bytes and extensions remain unchanged. */
-    suspend fun export(pageMap: List<Int>, destination: File) = withContext(Dispatchers.IO) {
-        require(pageMap.isNotEmpty() && pageMap.distinct().size == pageMap.size && pageMap.all { it in 0 until count })
-        ZipOutputStream(destination.outputStream().buffered()).use { output ->
-            output.setMethod(ZipOutputStream.DEFLATED)
-            pageMap.forEachIndexed { position, original ->
-                coroutineContext.ensureActive()
-                if (pdf != null) {
-                    val bitmap = image(original, 2400)
-                    try {
-                        output.putNextEntry(ZipEntry(String.format(Locale.ROOT, "%03d.jpg", position + 1)))
-                        check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output))
-                        output.closeEntry()
-                    } finally { /* Cache owns this bitmap until eviction/close. */ }
-                } else lock.withLock {
-                    check(!closed)
-                    val archive = checkNotNull(zip)
-                    val name = names[original]
-                    val extension = name.substringAfterLast('.')
-                    output.putNextEntry(ZipEntry(String.format(Locale.ROOT, "%03d", position + 1) + "." + extension))
-                    archive.getInputStream(checkNotNull(archive.getEntry(name))).use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            output.write(buffer, 0, n)
-                        }
-                    }
-                    output.closeEntry()
+    suspend fun writePage(original: Int, position: Int, output: ZipOutputStream) {
+        if (pdf != null) {
+            val bitmap = image(original, 2400)
+            try {
+                output.putNextEntry(ZipEntry(String.format(Locale.ROOT, "%03d.jpg", position + 1)))
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output))
+                output.closeEntry()
+            } finally { /* Cache owns this bitmap until eviction/close. */ }
+        } else lock.withLock {
+            check(!closed)
+            val archive = checkNotNull(zip)
+            val name = names[original]
+            val extension = name.substringAfterLast('.')
+            output.putNextEntry(ZipEntry(String.format(Locale.ROOT, "%03d", position + 1) + "." + extension))
+            archive.getInputStream(checkNotNull(archive.getEntry(name))).use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    output.write(buffer, 0, n)
                 }
             }
+            output.closeEntry()
         }
     }
 
@@ -141,8 +210,8 @@ class BookPages private constructor(
     }
 
     companion object {
-        suspend fun open(file: File, isPdf: Boolean): BookPages {
-            var acquired: BookPages? = null
+        suspend fun open(file: File, isPdf: Boolean): PageSource {
+            var acquired: PageSource? = null
             try {
                 return withContext(Dispatchers.IO) {
                     if (isPdf) {
@@ -150,7 +219,7 @@ class BookPages private constructor(
                         val renderer = try { PdfRenderer(descriptor) } catch (e: Exception) {
                             descriptor.close(); throw e
                         }
-                        try { BookPages(null, renderer, emptyList()).also { acquired = it } }
+                        try { PageSource(null, renderer, emptyList()).also { acquired = it } }
                         catch (error: Throwable) { renderer.close(); throw error }
                     } else {
                         val archive = ZipFile(file)
@@ -162,7 +231,7 @@ class BookPages private constructor(
                                 .sortedWith(NATURAL)
                                 .toList()
                             require(names.isNotEmpty())
-                            BookPages(archive, null, names).also { acquired = it }
+                            PageSource(archive, null, names).also { acquired = it }
                         } catch (e: Throwable) { archive.close(); throw e }
                     }
                 }

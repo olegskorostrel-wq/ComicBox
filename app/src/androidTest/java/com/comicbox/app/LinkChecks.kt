@@ -3,6 +3,8 @@ package com.comicbox.app
 import android.app.Activity
 import android.app.Instrumentation
 import android.graphics.Bitmap
+import android.graphics.pdf.PdfDocument
+import android.net.Uri
 import android.os.Bundle
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -11,6 +13,7 @@ import android.webkit.WebViewClient
 import com.comicbox.app.ui.library.configureReader
 import com.comicbox.app.data.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import okhttp3.*
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.ResponseBody.Companion.asResponseBody
@@ -141,8 +144,91 @@ class LinkChecks : Instrumentation() {
         try {
             check(saved.comic.originalCount == 2 && saved.comic.title == "Chapter")
             check(requests.takeLast(2) == listOf("/2.png", "/1.png"))
+            appendChecks(repo, saved, image, result)
         } finally { repo.discard(saved) }
         result.putBoolean("chapter_to_import", true)
+    }
+
+    private suspend fun appendChecks(repo: ComicRepository, linked: PendingImport, png: ByteArray, result: Bundle) {
+        val ids = repo.comics.first().map { it.id }.toSet()
+        val original = repo.prepareImport { file ->
+            ZipOutputStream(file.outputStream()).use { zip ->
+                for (i in 1..3) {
+                    zip.putNextEntry(ZipEntry("$i.png"))
+                    zip.write(png)
+                }
+            }
+            "Fixture"
+        }
+        val comic = repo.commit(original, listOf(0, 2))
+        suspend fun current() = checkNotNull(repo.dao.getById(comic.id))
+        val photo = File.createTempFile("photo", ".png", targetContext.cacheDir)
+        val pdf = File.createTempFile("test", ".pdf", targetContext.cacheDir)
+        val output = File.createTempFile("result", ".cbz", targetContext.cacheDir)
+        try {
+            repo.progress(comic.id, 1, comic.pageMap)
+            repo.pageCover(comic, 2)
+            val before = current()
+            val cover = repo.cover(comic).readBytes()
+            val source = repo.book(comic).readBytes()
+            check(runCatching { repo.append(comic.id, linked, emptyList()) }.isFailure)
+            check(current() == before)
+            repo.append(comic.id, linked, listOf(1))
+            repo.progress(comic.id, 0, comic.pageMap)
+            check(current() == before.copy(originalCount = 5, pageMap = listOf(0, 2, 4)))
+            check(repo.book(comic).readBytes().contentEquals(source))
+            check(repo.cover(comic).readBytes().contentEquals(cover))
+            result.putBoolean("append_web_preserves_book", true)
+            repo.updatePages(current(), listOf(0, 2, 3, 4))
+            photo.writeBytes(png)
+            val doc = PdfDocument()
+            try {
+                doc.finishPage(doc.startPage(PdfDocument.PageInfo.Builder(40, 60, 1).create()))
+                pdf.outputStream().use { doc.writeTo(it) }
+            } finally { doc.close() }
+            val model = withContext(Dispatchers.Main) { ComicViewModel(targetContext.applicationContext as App) }
+            suspend fun preview(file: File, cancel: Boolean = false) = withContext(Dispatchers.Main) {
+                model.addChapter(current())
+                if (file == pdf) model.addChapterFile(Uri.fromFile(file))
+                else model.addChapterPhotos(listOf(Uri.fromFile(file)))
+                while (model.busy) delay(20)
+                check(model.session?.target?.id == comic.id) { "Preview error: ${model.linkError}" }
+                if (cancel) model.back() else model.saveImport(emptySet())
+                while (model.busy) delay(20)
+                check(model.session == null && model.appendTarget == null)
+            }
+            val edited = current()
+            preview(photo, cancel = true)
+            check(current() == edited)
+            result.putBoolean("cancel_chapter_preview", true)
+            preview(photo)
+            preview(pdf)
+            val final = current()
+            check(final == before.copy(originalCount = 7, pageMap = listOf(0, 2, 3, 4, 5, 6)))
+            check(repo.comics.first().map { it.id }.toSet() == ids + comic.id)
+            result.putBoolean("append_photos_pdf_one_book", true)
+            val pages = repo.openBook(final)
+            try {
+                check(pages.parts.map { it.start } == listOf(0, 3, 5, 6))
+                for (i in listOf(4, 6, 0, 5)) pages.image(i, 100).recycle()
+                pages.export(final.pageMap, output)
+            } finally { pages.close() }
+            ZipFile(output).use { zip ->
+                val entries = zip.entries().asSequence().toList()
+                check(entries.map { it.name } == (1..5).map { "00$it.png" } + "006.jpg")
+                check(entries.all { it.method == ZipEntry.DEFLATED })
+                for (entry in entries.dropLast(1)) {
+                    check(zip.getInputStream(entry).use { it.readBytes().contentEquals(png) })
+                }
+                check(zip.getInputStream(entries.last()).use { it.read() == 255 && it.read() == 216 })
+            }
+            result.putBoolean("read_export_mixed_chapters", true)
+        } finally {
+            photo.delete()
+            pdf.delete()
+            output.delete()
+            withContext(NonCancellable) { repo.delete(comic) }
+        }
     }
 
     private suspend fun readerChecks(result: Bundle): Chapter = withContext(Dispatchers.Main) {

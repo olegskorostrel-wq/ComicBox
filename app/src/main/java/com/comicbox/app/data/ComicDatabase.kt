@@ -38,6 +38,8 @@ interface ComicDao {
     suspend fun updateCover(id: String, custom: Boolean, version: Long)
     @Query("UPDATE comics SET pageMap = :pageMap, lastPos = :position, coverVersion = :version WHERE id = :id")
     suspend fun updatePages(id: String, pageMap: List<Int>, position: Int, version: Long): Int
+    @Query("UPDATE comics SET originalCount = :total, pageMap = :pages WHERE id = :id AND originalCount = :previous")
+    suspend fun appendPages(id: String, previous: Int, total: Int, pages: List<Int>): Int
     @Query("DELETE FROM comics WHERE id = :id") suspend fun delete(id: String)
     @Query("UPDATE comics SET title = :title WHERE id = :id")
     suspend fun rename(id: String, title: String): Int
