@@ -1,0 +1,10 @@
+{
+  "applicationId": "com.comicbox.app",
+  "versionCode": 6,
+  "versionName": "0.1.5",
+  "tag": "v0.1.5",
+  "apkName": "ComicBox-0.1.5.apk",
+  "size": 10964555,
+  "sha256": "e83bdee7fd82e7fa6298269f5f8ad30306b3e74abd84a41037a7d783b47f8958",
+  "minSdk": 26
+}
