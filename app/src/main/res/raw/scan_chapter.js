@@ -31,7 +31,14 @@
                 else if (!prefix && path.startsWith("/static/")) address = path;
                 const image = absolute(address);
                 if (!image) return { error: "unsupported" };
-                result.images.push(image);
+                // This CDN serves the picture at its path. The reader's extra
+                // query yields HTTP 300. Keep all other hosts' URLs intact.
+                const picture = new URL(image);
+                if (picture.host === "rm.one-way.work") {
+                    picture.search = "";
+                    picture.hash = "";
+                }
+                result.images.push(picture.href);
                 if (result.images.length > 500) return { error: "limit" };
             }
             if (result.images.length) {

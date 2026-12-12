@@ -94,7 +94,7 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
     fun openWebsite() {
         val url = linkText?.bookUrl()
         if (url == null) linkError = R.string.link_invalid
-        else chapterAddress = linkText?.trim()
+        else chapterAddress = linkText?.trim()?.readerAddress()
     }
     fun closeWebsite() { chapterAddress = null }
     var linkError by mutableStateOf<Int?>(null)

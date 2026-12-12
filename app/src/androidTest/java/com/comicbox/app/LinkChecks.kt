@@ -78,6 +78,14 @@ class LinkChecks : Instrumentation() {
             }
         check(listOf("http://x.org", "https://a:b@x.org/", "file:///test").all { it.bookUrl() == null })
         result.putBoolean("reject_invalid", true)
+        val alias = "https://1.readmanga.club/demo/vol1/1?mtr=true#page"
+        check(alias.readerAddress() == "https://readmanga.me/demo/vol1/1?mtr=true#page")
+        for (unchanged in listOf(alias.readerAddress(), alias.replace(".club", ".club.example"),
+            alias.replace("mtr=true", "private=1"), alias.replace("vol1/1", "profile"),
+            alias.replace("club/", "club:8443/"), alias.replace("#page", "#private"))) {
+            check(unchanged.readerAddress() == unchanged)
+        }
+        result.putBoolean("chapter_alias_scope", true)
         val direct = load("start")
         try {
             check(direct.comic.title == "Test Book" && direct.comic.originalCount == 1)
@@ -155,6 +163,12 @@ class LinkChecks : Instrumentation() {
                             ]});
                             </script><img src="/logo.png">
                         """
+                        "/demo/vol2/1" -> """
+                            <script type="application/json">
+                            rm_h.readerInit(chapterInfo, [['https://rm.one-way.work/','',"auto/nn001.png_res.jpg?reader=1",1114,1600,''],
+                            ['https://cdn.example.org/','',"auto/nn002.jpg?keep=2",975,1400,'']]);
+                            </script>
+                        """
                         "/scroll" -> """
                             <header><img src="/ad.png" width=400 height=300></header>
                             <div id="reader"><img data-src="/a?id=2"><img data-src="/a?id=2"></div>
@@ -194,6 +208,11 @@ class LinkChecks : Instrumentation() {
             check(indexed.images.map { it.toString() } == listOf("https://img.example.org/2.png", "https://img.example.org/1.png"))
             check(indexed.origin == "https://1.readmanga.example/")
             result.putBoolean("reader_index_in_order", true)
+            val cdn = loadPage("https://1.readmanga.club/demo/vol2/1?mtr=true#page".readerAddress())
+            check(cdn.origin == "https://readmanga.me/")
+            check(cdn.images.map { it.toString() } == listOf(
+                "https://rm.one-way.work/auto/nn001.png_res.jpg", "https://cdn.example.org/auto/nn002.jpg?keep=2"))
+            result.putBoolean("chapter_cdn_query_scope", true)
             val dynamic = loadPage("https://example.org/scroll")
             check(dynamic.images.map { it.toString() } == listOf("https://example.org/a?id=2", "https://cdn.example.org/b.jpg"))
             result.putBoolean("dynamic_images_and_deduplication", true)

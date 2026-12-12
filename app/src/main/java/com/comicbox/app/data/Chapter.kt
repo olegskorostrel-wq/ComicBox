@@ -9,6 +9,18 @@ import kotlin.coroutines.resume
 
 data class Chapter(val title: String, val images: List<HttpUrl>, val origin: String, val userAgent: String)
 
+// Only map public chapter links from the known alias. Keep unrelated URLs,
+// custom ports and private query parameters on their original host.
+internal fun String.readerAddress(): String {
+    val url = bookUrl() ?: return this
+    if (url.host != "1.readmanga.club" || url.port != 443 ||
+        !url.encodedPath.matches(Regex("""/[^/]+/vol\d+/\d+(?:[._-]\d+)*/?""")) ||
+        (url.encodedQuery != null && url.encodedQuery != "mtr=true") ||
+        substringAfter('#', "") !in setOf("", "page")) return this
+    return url.newBuilder().host("readmanga.me")
+        .fragment(if (endsWith("#page")) "page" else null).build().toString()
+}
+
 private suspend fun WebView.evaluate(script: String): String? =
     suspendCancellableCoroutine { continuation ->
         evaluateJavascript(script) { result ->
