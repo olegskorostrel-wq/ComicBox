@@ -4,7 +4,9 @@ Android-приложение для чтения ZIP/CBZ/PDF и упаковки
 
 ## Установка
 
-[Скачать последний APK](https://github.com/olegskorostrel-wq/ComicBox/releases/latest) — откройте релиз и выберите файл ComicBox-….apk.
+**[Скачать ComicBox 0.1.5 для Android](https://raw.githubusercontent.com/olegskorostrel-wq/ComicBox/30436b00656882121ecc01a14358c252995e994e/ComicBox-0.1.5.apk)** · [Контрольная сумма и версия](https://github.com/olegskorostrel-wq/ComicBox/blob/30436b00656882121ecc01a14358c252995e994e/update.json)
+
+В 0.1.5 появился импорт по ссылке. Для ручной установки используйте APK выше. Встроенное обновление получает версии из [GitHub Releases](https://github.com/olegskorostrel-wq/ComicBox/releases/latest).
 
 Устанавливайте APK поверх старой версии. **Не удаляйте приложение и не очищайте данные**: библиотека хранится внутри приложения. Android 8.0/API 26 и новее.
 
