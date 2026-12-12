@@ -34,20 +34,25 @@ object AppUpdates {
             if (target.protocol != "https" || !(target.host == "github.com" || target.host.endsWith(".githubusercontent.com")))
                 throw IOException("Untrusted update host")
             val connection = target.openConnection() as HttpURLConnection
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 15000
-            connection.readTimeout = 30000
-            connection.setRequestProperty("User-Agent", "ComicBox-Android")
-            connection.setRequestProperty("Accept-Encoding", "identity")
-            val status = connection.responseCode
-            if (status in listOf(301, 302, 303, 307, 308)) {
-                val location = connection.getHeaderField("Location")
+            try {
+                connection.instanceFollowRedirects = false
+                connection.connectTimeout = 15000
+                connection.readTimeout = 30000
+                connection.setRequestProperty("User-Agent", "ComicBox-Android")
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                val status = connection.responseCode
+                if (status in listOf(301, 302, 303, 307, 308)) {
+                    val location = connection.getHeaderField("Location")
+                    connection.disconnect()
+                    if (location == null) throw IOException("Missing redirect")
+                    target = URL(target, location)
+                } else {
+                    if (status != 200) { connection.disconnect(); throw IOException("HTTP $status") }
+                    return connection
+                }
+            } catch (error: Exception) {
                 connection.disconnect()
-                if (location == null) throw IOException("Missing redirect")
-                target = URL(target, location)
-            } else {
-                if (status != 200) { connection.disconnect(); throw IOException("HTTP $status") }
-                return connection
+                throw error
             }
         }
         throw IOException("Too many redirects")

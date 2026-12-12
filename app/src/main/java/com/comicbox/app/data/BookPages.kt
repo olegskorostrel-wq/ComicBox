@@ -10,6 +10,7 @@ import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
 import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -68,12 +69,15 @@ class BookPages private constructor(
             val rendered = if (pdf != null) {
                 pdf.openPage(index).use { page ->
                     val side = if (shortSide) min(page.width, page.height) else max(page.width, page.height)
-                    val scale = min(size.toFloat() / side, 4000f / max(page.width, page.height))
+                    val pixelBudget = kotlin.math.sqrt(8.0 * 1024 * 1024 / (page.width.toDouble() * page.height)).toFloat()
+                    val scale = min(min(size.toFloat() / side, 4000f / max(page.width, page.height)), pixelBudget)
                     val bitmap = Bitmap.createBitmap(max(1, (page.width * scale).roundToInt()),
                         max(1, (page.height * scale).roundToInt()), Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)
-                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                    bitmap
+                    try {
+                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bitmap
+                    } catch (error: Throwable) { bitmap.recycle(); throw error }
                 }
             } else {
                 val archive = checkNotNull(zip)
@@ -126,7 +130,7 @@ class BookPages private constructor(
         }
     }
 
-    suspend fun close() = withContext(Dispatchers.IO) {
+    suspend fun close() = withContext(Dispatchers.IO + NonCancellable) {
         lock.withLock {
             if (!closed) {
                 closed = true
@@ -137,25 +141,34 @@ class BookPages private constructor(
     }
 
     companion object {
-        suspend fun open(file: File, isPdf: Boolean): BookPages = withContext(Dispatchers.IO) {
-            if (isPdf) {
-                val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                val renderer = try { PdfRenderer(descriptor) } catch (e: Exception) {
-                    descriptor.close(); throw e
+        suspend fun open(file: File, isPdf: Boolean): BookPages {
+            var acquired: BookPages? = null
+            try {
+                return withContext(Dispatchers.IO) {
+                    if (isPdf) {
+                        val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                        val renderer = try { PdfRenderer(descriptor) } catch (e: Exception) {
+                            descriptor.close(); throw e
+                        }
+                        try { BookPages(null, renderer, emptyList()).also { acquired = it } }
+                        catch (error: Throwable) { renderer.close(); throw error }
+                    } else {
+                        val archive = ZipFile(file)
+                        try {
+                            val names = archive.entries().asSequence()
+                                .filter { !it.isDirectory }
+                                .map { it.name }
+                                .filter { it.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "webp") }
+                                .sortedWith(NATURAL)
+                                .toList()
+                            require(names.isNotEmpty())
+                            BookPages(archive, null, names).also { acquired = it }
+                        } catch (e: Throwable) { archive.close(); throw e }
+                    }
                 }
-                BookPages(null, renderer, emptyList())
-            } else {
-                val archive = ZipFile(file)
-                try {
-                    val names = archive.entries().asSequence()
-                        .filter { !it.isDirectory }
-                        .map { it.name }
-                        .filter { it.substringAfterLast('.', "").lowercase() in setOf("jpg", "jpeg", "png", "webp") }
-                        .sortedWith(NATURAL)
-                        .toList()
-                    require(names.isNotEmpty())
-                    BookPages(archive, null, names)
-                } catch (e: Exception) { archive.close(); throw e }
+            } catch (error: Throwable) {
+                acquired?.close()
+                throw error
             }
         }
     }
@@ -168,7 +181,8 @@ fun decodeImage(size: Int, shortSide: Boolean = false, open: () -> InputStream):
     require(options.outWidth > 0 && options.outHeight > 0)
     options.inSampleSize = 1
     val decodeSide = if (shortSide) min(options.outWidth, options.outHeight) else max(options.outWidth, options.outHeight)
-    while (decodeSide / options.inSampleSize > size * 2 || max(options.outWidth, options.outHeight) / options.inSampleSize > 8000) options.inSampleSize *= 2
+    while (decodeSide / options.inSampleSize > size * 2 ||
+        options.outWidth.toLong() * options.outHeight / options.inSampleSize / options.inSampleSize > 8L * 1024 * 1024) options.inSampleSize *= 2
     options.inJustDecodeBounds = false
     val decoded = open().use { requireNotNull(BitmapFactory.decodeStream(it, null, options)) }
     val orientation = try {

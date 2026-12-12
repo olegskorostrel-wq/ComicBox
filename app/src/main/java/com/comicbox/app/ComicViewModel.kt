@@ -16,12 +16,16 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 enum class BookMode { TRIM, READER, COVER, EDIT_PAGES }
 data class BookSession(val comic: Comic, val pages: BookPages, val mode: BookMode)
 
 class ComicViewModel(application: Application) : AndroidViewModel(application) {
+    private val progressWrites = Mutex()
+    private var lastReaderPages: Pair<String, List<Int>>? = null
     val repository = (application as App).repository
     val comics = repository.comics.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     private val readingSettings = ReadingSettings(application)
@@ -93,6 +97,7 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
         prepareNext()
     }
     private suspend fun prepareNext() {
+        var failed = false
         while (queue.isNotEmpty()) {
             val uri = queue.removeFirst()
             var prepared: PendingImport? = null
@@ -101,15 +106,17 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
                 val pages = BookPages.open(File(prepared.directory, prepared.comic.fileName), prepared.comic.isPdf)
                 pending = prepared
                 session = BookSession(prepared.comic, pages, BookMode.TRIM)
+                if (failed) messages.trySend(R.string.import_failed)
                 return
             } catch (e: CancellationException) {
                 withContext(NonCancellable) { prepared?.let { repository.discard(it) } }
                 throw e
             } catch (_: Exception) {
                 prepared?.let { repository.discard(it) }
-                messages.send(R.string.import_failed)
+                failed = true
             }
         }
+        if (failed) messages.trySend(R.string.import_failed)
     }
     fun saveImport(excluded: Set<Int>) = operation(R.string.import_failed) {
         val current = pending ?: return@operation
@@ -124,9 +131,14 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun open(comic: Comic, mode: BookMode) = operation(R.string.open_failed) {
         val pages = BookPages.open(repository.book(comic), comic.isPdf)
-        if (mode == BookMode.READER) repository.dao.updateOpened(comic.id, System.currentTimeMillis())
-        val opened = if (mode == BookMode.READER && !tracksProgress(comic.id)) comic.copy(lastPos = 0) else comic
-        session = BookSession(opened, pages, mode)
+        var transferred = false
+        try {
+            if (mode == BookMode.READER) repository.dao.updateOpened(comic.id, System.currentTimeMillis())
+            val opened = if (mode == BookMode.READER && !tracksProgress(comic.id)) comic.copy(lastPos = 0) else comic
+            session = BookSession(opened, pages, mode)
+            if (mode == BookMode.READER) lastReaderPages = comic.id to comic.pageMap
+            transferred = true
+        } finally { if (!transferred) pages.close() }
     }
     fun back() = operation(R.string.open_failed) {
         session?.pages?.close()
@@ -173,8 +185,18 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
         messages.send(R.string.export_saved)
     }
     fun progress(id: String, position: Int) {
+        val pages = lastReaderPages?.takeIf { it.first == id }?.second ?: return
         viewModelScope.launch {
-            if (tracksProgress(id)) repository.dao.updateProgress(id, position, System.currentTimeMillis())
+            try {
+                progressWrites.withLock {
+                    if (tracksProgress(id)) repository.progress(id, position, pages)
+                }
+            } catch (error: CancellationException) { throw error }
+            catch (_: Exception) { messages.trySend(R.string.progress_failed) }
         }
+    }
+    override fun onCleared() {
+        repository.cleanup(session?.pages, pending)
+        super.onCleared()
     }
 }

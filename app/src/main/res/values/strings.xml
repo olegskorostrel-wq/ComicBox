@@ -104,4 +104,5 @@
     <string name="archive_name">Название архива</string>
     <string name="archive_zip_hint">Расширение .zip добавится автоматически.</string>
     <string name="archive_name_invalid">Введи непустое допустимое название без служебных символов и точки в конце. Слишком длинные названия запрещены.</string>
+    <string name="progress_failed">Не удалось сохранить позицию чтения. Проверь свободное место.</string>
 </resources>

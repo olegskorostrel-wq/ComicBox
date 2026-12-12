@@ -4,9 +4,16 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.DocumentsContract
 import android.util.AtomicFile
 import androidx.room.Room
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -21,12 +28,41 @@ data class PendingImport(val comic: Comic, val directory: File)
 class ComicRepository(private val context: Context) {
     private val database = Room.databaseBuilder(context, ComicDatabase::class.java, "comics.db").build()
     val dao = database.comics()
-    val comics = dao.observeAll()
     private val covers = Mutex()
     private val root = File(context.filesDir, "comics")
+    private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recovered = worker.async {
+        // A new process has no active imports. Only remove our abandoned UUID cache folders.
+        File(context.cacheDir, "imports").listFiles()?.filter { isUuid(it.name) }?.forEach { it.deleteRecursively() }
+        root.listFiles()?.filter { it.name.startsWith(".deleted-") && isUuid(it.name.removePrefix(".deleted-")) }?.forEach { trash ->
+            val id = trash.name.removePrefix(".deleted-")
+            val original = File(root, id)
+            if (dao.getById(id) == null) trash.deleteRecursively()
+            else if (!original.exists()) check(trash.renameTo(original))
+        }
+    }
+    val comics = flow { recovered.await(); emitAll(dao.observeAll()) }
+    private fun isUuid(value: String) = runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
+    fun cleanup(pages: BookPages?, pending: PendingImport?) {
+        worker.launch {
+            runCatching { pages?.close() }
+            runCatching { pending?.let { discard(it) } }
+        }
+    }
     fun directory(comic: Comic) = File(root, comic.id)
     fun book(comic: Comic) = File(directory(comic), comic.fileName)
     fun cover(comic: Comic) = File(directory(comic), "thumb.jpg")
+
+    suspend fun progress(id: String, position: Int, expectedPages: List<Int>) {
+        recovered.await()
+        covers.withLock {
+            val current = dao.getById(id) ?: return@withLock
+            // A late reader callback must not overwrite progress after pages were edited.
+            if (current.pageMap == expectedPages && position in current.pageMap.indices) {
+                dao.updateProgress(id, position, System.currentTimeMillis())
+            }
+        }
+    }
 
     suspend fun rename(comic: Comic, title: String) = withContext(Dispatchers.IO) {
         val trimmed = title.trim()
@@ -35,6 +71,7 @@ class ComicRepository(private val context: Context) {
     }
 
     suspend fun delete(comic: Comic) = withContext(Dispatchers.IO) {
+        recovered.await()
         covers.withLock {
             // Only our private UUID directory is moved/deleted; the SAF original is untouched.
             val source = directory(comic)
@@ -53,41 +90,51 @@ class ComicRepository(private val context: Context) {
         }
     }
 
-    suspend fun prepare(uri: Uri): PendingImport = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        } ?: uri.lastPathSegment.orEmpty()
-        val pending = File(context.cacheDir, "imports/${UUID.randomUUID()}")
-        check(pending.mkdirs())
+    suspend fun prepare(uri: Uri): PendingImport {
+        var acquiredDirectory: File? = null
         try {
-            val raw = File(pending, "source")
-            requireNotNull(resolver.openInputStream(uri)).use { input ->
-                raw.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
+            return withContext(Dispatchers.IO) {
+                recovered.await()
+                val resolver = context.contentResolver
+                val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getString(0) else null
+                } ?: uri.lastPathSegment.orEmpty()
+                val pending = File(context.cacheDir, "imports/${UUID.randomUUID()}")
+                acquiredDirectory = pending
+                check(pending.mkdirs())
+                try {
+                    val raw = File(pending, "source")
+                    requireNotNull(resolver.openInputStream(uri)).use { input ->
+                        raw.outputStream().use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                            }
+                        }
                     }
-                }
+                    val signature = ByteArray(5)
+                    raw.inputStream().use { it.read(signature) }
+                    val isPdf = signature.contentEquals("%PDF-".toByteArray(Charsets.US_ASCII))
+                    val fileName = if (isPdf) "book.pdf" else "book.zip"
+                    val file = File(pending, fileName)
+                    check(raw.renameTo(file))
+                    val pages = BookPages.open(file, isPdf)
+                    try {
+                        require(pages.count > 0)
+                        // Validate at least one actual image before offering the import screen.
+                        pages.image(0, 200)
+                        PendingImport(Comic(UUID.randomUUID().toString(), name.substringBeforeLast('.').ifBlank { name },
+                            fileName, isPdf, pages.count, (0 until pages.count).toList()), pending)
+                    } finally { pages.close() }
+                } catch (e: Throwable) { pending.deleteRecursively(); throw e }
             }
-            val signature = ByteArray(5)
-            raw.inputStream().use { it.read(signature) }
-            val isPdf = signature.contentEquals("%PDF-".toByteArray(Charsets.US_ASCII))
-            val fileName = if (isPdf) "book.pdf" else "book.zip"
-            val file = File(pending, fileName)
-            check(raw.renameTo(file))
-            val pages = BookPages.open(file, isPdf)
-            try {
-                require(pages.count > 0)
-                // Validate at least one actual image before offering the import screen.
-                pages.image(0, 200)
-                PendingImport(Comic(UUID.randomUUID().toString(), name.substringBeforeLast('.').ifBlank { name },
-                    fileName, isPdf, pages.count, (0 until pages.count).toList()), pending)
-            } finally { pages.close() }
-        } catch (e: Throwable) { pending.deleteRecursively(); throw e }
+        } catch (error: Throwable) {
+            withContext(Dispatchers.IO + NonCancellable) { acquiredDirectory?.deleteRecursively() }
+            throw error
+        }
     }
 
     suspend fun discard(pending: PendingImport) = withContext(Dispatchers.IO) { pending.directory.deleteRecursively(); Unit }
@@ -176,14 +223,26 @@ class ComicRepository(private val context: Context) {
     }
 
     suspend fun export(comic: Comic, uri: Uri) = withContext(Dispatchers.IO) {
-        val temporary = File.createTempFile("comic-export-", ".cbz", context.cacheDir)
+        var temporary: File? = null
         try {
+            val staged = File.createTempFile("comic-export-", ".cbz", context.cacheDir).also { temporary = it }
             val pages = BookPages.open(book(comic), comic.isPdf)
-            try { pages.export(comic.pageMap, temporary) } finally { pages.close() }
+            try { pages.export(comic.pageMap, staged) } finally { pages.close() }
             requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { output ->
-                temporary.inputStream().use { input -> input.copyTo(output, 64 * 1024) }
+                staged.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                    }
+                }
             }
-        } finally { temporary.delete() }
+        } catch (error: Exception) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            throw error
+        } finally { temporary?.delete() }
     }
 
     private fun writeCover(file: File, bitmap: Bitmap) {

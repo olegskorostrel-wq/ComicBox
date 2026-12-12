@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -130,7 +131,7 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
         if (panels && !dragging && !showJump) { delay(3000); panels = false }
     }
     val configuration = LocalConfiguration.current
-    val pageSize = maxOf(configuration.screenWidthDp, configuration.screenHeightDp) * 3
+    val pageSize = (maxOf(configuration.screenWidthDp, configuration.screenHeightDp) * LocalDensity.current.density).roundToInt().coerceIn(600, 4000)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val currentPosition by rememberUpdatedState(pager.currentPage)
     val progressCallback by rememberUpdatedState(onProgress)
@@ -139,7 +140,10 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
             if (event == Lifecycle.Event.ON_STOP) progressCallback(session.comic.id, currentPosition)
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            progressCallback(session.comic.id, currentPosition)
+        }
     }
     LaunchedEffect(pager, session.comic.id) {
         snapshotFlow { pager.settledPage }.distinctUntilChanged().collect { onProgress(session.comic.id, it) }
@@ -229,7 +233,8 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
 private fun PageImage(pages: BookPages, index: Int, size: Int, scale: ContentScale, modifier: Modifier, zoom: ZoomState? = null, onTap: ((Float) -> Unit)? = null) {
     var layoutWidth by remember { mutableFloatStateOf(1f) }
     var retry by remember(pages, index) { mutableIntStateOf(0) }
-    val result by produceState<Result<Bitmap>?>(null, pages, index, retry) {
+    val result by produceState<Result<Bitmap>?>(null, pages, index, size, retry) {
+        value = null
         value = try { Result.success(pages.image(index, size, shortSide = size <= 600)) }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { Result.failure(e) }
