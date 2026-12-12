@@ -155,8 +155,7 @@ class ComicRepository(private val context: Context) {
     suspend fun append(id: String, pending: PendingImport, selected: List<Int>) = withContext(Dispatchers.IO) {
         recovered.await()
         val extra = pending.comic
-        require(selected.isNotEmpty() && selected == selected.distinct().sorted() &&
-            selected.all { it in 0 until extra.originalCount })
+        validateOrder(selected, extra.originalCount)
         val source = BookPages.open(File(pending.directory, extra.fileName), extra.isPdf)
         try {
             check(source.count == extra.originalCount)
@@ -185,7 +184,7 @@ class ComicRepository(private val context: Context) {
     }
 
     suspend fun commit(pending: PendingImport, pageMap: List<Int>): Comic = withContext(Dispatchers.IO) {
-        require(pageMap.isNotEmpty() && pageMap.all { it in 0 until pending.comic.originalCount })
+        validateOrder(pageMap, pending.comic.originalCount)
         val comic = pending.comic.copy(pageMap = pageMap, coverVersion = System.currentTimeMillis())
         val pages = BookPages.open(File(pending.directory, comic.fileName), comic.isPdf)
         try {
@@ -240,10 +239,8 @@ class ComicRepository(private val context: Context) {
     suspend fun updatePages(comic: Comic, pageMap: List<Int>) = withContext(Dispatchers.IO) {
         covers.withLock {
             val current = checkNotNull(dao.getById(comic.id))
-            require(pageMap.isNotEmpty() && pageMap == pageMap.distinct().sorted() && pageMap.all { it in 0 until current.originalCount })
-            val original = current.pageMap[current.lastPos.coerceIn(current.pageMap.indices)]
-            val position = pageMap.indexOf(original).takeIf { it >= 0 }
-                ?: pageMap.indexOfFirst { it > original }.takeIf { it >= 0 } ?: pageMap.lastIndex
+            validateOrder(pageMap, current.originalCount)
+            val position = readingPosition(current.pageMap, current.lastPos, pageMap)
             val changeCover = !current.customCover && pageMap.first() != current.pageMap.first()
             val previous = if (changeCover) cover(current).readBytes() else null
             val pages = if (changeCover) openBook(current) else null

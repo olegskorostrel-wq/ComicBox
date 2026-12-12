@@ -193,7 +193,7 @@ class LinkChecks : Instrumentation() {
                 else model.addChapterPhotos(listOf(Uri.fromFile(file)))
                 while (model.busy) delay(20)
                 check(model.session?.target?.id == comic.id) { "Preview error: ${model.linkError}" }
-                if (cancel) model.back() else model.saveImport(emptySet())
+                if (cancel) model.back() else model.saveImport(checkNotNull(model.session).comic.pageMap)
                 while (model.busy) delay(20)
                 check(model.session == null && model.appendTarget == null)
             }
@@ -223,12 +223,77 @@ class LinkChecks : Instrumentation() {
                 check(zip.getInputStream(entries.last()).use { it.read() == 255 && it.read() == 216 })
             }
             result.putBoolean("read_export_mixed_chapters", true)
+            reorderChecks(repo, final, output, result)
         } finally {
             photo.delete()
             pdf.delete()
             output.delete()
             withContext(NonCancellable) { repo.delete(comic) }
         }
+    }
+
+    private suspend fun reorderChecks(repo: ComicRepository, comic: Comic, output: File, result: Bundle) {
+        val draft = PageDraft(comic.pageMap, comic.originalCount)
+        draft.move(5, 4)
+        check(draft.order == listOf(0, 2, 3, 4, 6, 5))
+        draft.hide(4)
+        draft.restore(6)
+        check(draft.order[4] == 6)
+        repeat(3) { draft.undo() }
+        check(!draft.changed && draft.hidden == listOf(1))
+        draft.restore(1)
+        check(draft.order == (0..6).toList())
+        draft.undo()
+        draft.move(5, 0)
+        draft.move(3, 1)
+        check(draft.order == listOf(6, 3, 0, 2, 4, 5))
+        result.putBoolean("reorder_hide_restore_undo", true)
+
+        val cover = repo.cover(comic).readBytes()
+        for (invalid in listOf(listOf(0, 0), emptyList(), listOf(7), listOf(-1))) {
+            check(runCatching { repo.updatePages(comic, invalid) }.isFailure)
+        }
+        check(repo.dao.getById(comic.id) == comic)
+        repo.updatePages(comic, draft.order)
+        repo.progress(comic.id, 0, comic.pageMap)
+        val saved = checkNotNull(repo.dao.getById(comic.id))
+        check(saved == comic.copy(pageMap = draft.order, lastPos = 3))
+        check(repo.cover(comic).readBytes().contentEquals(cover))
+        val reopened = PageDraft(saved.pageMap, saved.originalCount)
+        check(reopened.order == draft.order && reopened.hidden == listOf(1))
+        result.putBoolean("reorder_saved_progress_cover", true)
+        val pages = repo.openBook(saved)
+        try {
+            val positions = pages.parts.positions(saved.pageMap)
+            check(positions.map { it.first } == listOf(2, 1, 5, 0))
+            check(positions[1] == ChapterPosition(1, 4, 2))
+            pages.export(saved.pageMap, output)
+            ZipFile(output).use { zip ->
+                check(zip.entries().asSequence().map { it.name }.toList() == listOf("001.jpg") + (2..6).map { "00$it.png" })
+            }
+        } finally { pages.close() }
+        result.putBoolean("reorder_chapters_and_export", true)
+        reopened.hide(3)
+        repo.updatePages(saved, reopened.order)
+        val afterHide = checkNotNull(repo.dao.getById(comic.id))
+        check(afterHide.pageMap[afterHide.lastPos] == 4)
+        result.putBoolean("reorder_reading_fallback", true)
+        val extra = repo.prepare(Uri.fromFile(repo.book(comic)))
+        try {
+            repo.append(comic.id, extra, listOf(2, 0, 1))
+            val appended = checkNotNull(repo.dao.getById(comic.id))
+            check(appended.pageMap == afterHide.pageMap + listOf(9, 7, 8))
+            check(appended.lastPos == afterHide.lastPos)
+        } finally { repo.discard(extra) }
+        val pending = repo.prepare(Uri.fromFile(repo.book(comic)))
+        val imported = repo.commit(pending, listOf(2, 0, 1))
+        try {
+            check(repo.dao.getById(imported.id)?.pageMap == listOf(2, 0, 1))
+            repo.updatePages(imported, listOf(0, 2, 1))
+            val swapped = checkNotNull(repo.dao.getById(imported.id))
+            check(swapped.lastPos == 1 && swapped.coverVersion > imported.coverVersion)
+        } finally { repo.delete(imported) }
+        result.putBoolean("reorder_import_append_auto_cover", true)
     }
 
     private suspend fun readerChecks(result: Bundle): Chapter = withContext(Dispatchers.Main) {

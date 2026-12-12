@@ -24,14 +24,13 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.semantics.contentDescription
@@ -45,6 +44,8 @@ import com.comicbox.app.BookMode
 import com.comicbox.app.BookSession
 import com.comicbox.app.R
 import com.comicbox.app.data.BookPages
+import com.comicbox.app.data.chapterIndex
+import com.comicbox.app.data.positions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -58,60 +59,27 @@ import kotlin.math.roundToInt
 @Composable
 fun BookScreen(
     session: BookSession, busy: Boolean, onBack: () -> Unit,
-    onSave: (Set<Int>) -> Unit, onCover: (Int) -> Unit, onProgress: (String, Int) -> Unit,
-    onSavePages: (Set<Int>) -> Unit
+    onSave: (List<Int>) -> Unit, onCover: (Int) -> Unit, onProgress: (String, Int) -> Unit,
+    onSavePages: (List<Int>) -> Unit
 ) {
-    var excluded by rememberSaveable(session.comic.id, session.mode) {
-        mutableStateOf(if (session.mode == BookMode.EDIT_PAGES) {
-            val visible = session.comic.pageMap.toHashSet()
-            (0 until session.pages.count).filterNot { it in visible }
-        } else emptyList<Int>())
-    }
-    val isReader = session.mode == BookMode.READER
-    val isEdit = session.mode == BookMode.EDIT_PAGES
-    val isTrim = session.mode == BookMode.TRIM || isEdit
-    if (isReader) {
-        ReaderContent(session, Modifier.fillMaxSize(), onProgress, onBack)
-        return
-    }
-    fun savePages(selection: Set<Int>) { if (isEdit) onSavePages(selection) else onSave(selection) }
-    Scaffold(topBar = {
-        TopAppBar(title = { Text(if (session.target != null) stringResource(R.string.add_chapter)
-            else if (isEdit) stringResource(R.string.edit_pages) else if (isTrim) stringResource(R.string.trim_title)
-            else if (isReader) session.comic.title else stringResource(R.string.cover_from_book)) },
-            navigationIcon = { TextButton(onClick = onBack, enabled = !busy) { Text(stringResource(R.string.back)) } })
-    }, bottomBar = {
-        if (isTrim) {
-            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(stringResource(R.string.pages_remaining, session.pages.count - excluded.size, session.pages.count))
-                Button(onClick = { savePages(excluded.toSet()) }, enabled = !busy && excluded.size < session.pages.count) {
-                    Text(if (session.target != null) stringResource(R.string.append_selected, session.pages.count - excluded.size)
-                        else stringResource(R.string.save_without_selected))
-                }
-                if (session.target == null) {
-                    TextButton(onClick = { savePages(emptySet()) }, enabled = !busy) { Text(stringResource(R.string.keep_all)) }
-                }
-            }
-        }
-    }) { padding ->
-        if (isReader) {
-            ReaderContent(session, Modifier.fillMaxSize().padding(padding), onProgress, onBack)
-        } else {
+    when (session.mode) {
+        BookMode.READER -> ReaderContent(session, Modifier.fillMaxSize(), onProgress, onBack)
+        BookMode.TRIM -> PageEditor(session, busy, onBack, onSave)
+        BookMode.EDIT_PAGES -> PageEditor(session, busy, onBack, onSavePages)
+        BookMode.COVER -> Scaffold(topBar = {
+            TopAppBar(title = { Text(stringResource(R.string.cover_from_book)) },
+                navigationIcon = { TextButton(onClick = onBack, enabled = !busy) { Text(stringResource(R.string.back)) } })
+        }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                Text(if (session.target != null) stringResource(R.string.append_preview, session.target.title)
-                    else stringResource(if (isEdit) R.string.edit_pages_hint else if (isTrim) R.string.trim_hint else R.string.cover_page_hint),
-                    Modifier.padding(12.dp), maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                Text(stringResource(R.string.cover_page_hint), Modifier.padding(12.dp))
                 LazyVerticalGrid(GridCells.Fixed(4), contentPadding = PaddingValues(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items((0 until session.pages.count).toList(), key = { it }) { index ->
-                        val selected = index in excluded
-                        Column(Modifier.clickable(enabled = !busy) {
-                            if (isTrim) excluded = if (selected) excluded - index else excluded + index else onCover(index)
-                        }, horizontalAlignment = Alignment.CenterHorizontally) {
+                    items(session.pages.count) { index ->
+                        Column(Modifier.clickable(enabled = !busy) { onCover(index) },
+                            horizontalAlignment = Alignment.CenterHorizontally) {
                             PageImage(session.pages, index, 200, ContentScale.Crop,
-                                Modifier.fillMaxWidth().aspectRatio(3f / 4).alpha(if (selected) .4f else 1f))
-                            Text(stringResource(R.string.page_number, index + 1),
-                                textDecoration = if (selected) TextDecoration.LineThrough else TextDecoration.None)
+                                Modifier.fillMaxWidth().aspectRatio(3f / 4))
+                            Text(stringResource(R.string.page_number, index + 1))
                         }
                     }
                 }
@@ -228,7 +196,8 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
     if (showChapters) {
         val map = session.comic.pageMap
         val parts = session.pages.parts
-        val active = parts.indexOfLast { it.start <= map[pager.currentPage] }.coerceAtLeast(0)
+        val positions = remember(session) { parts.positions(map) }
+        val active = parts.chapterIndex(map[pager.currentPage])
         val list = rememberLazyListState(initialFirstVisibleItemIndex = active)
         AlertDialog(onDismissRequest = { showChapters = false },
             title = { Text(stringResource(R.string.chapters_list)) },
@@ -236,15 +205,16 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
                 LazyColumn(state = list, modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
                     items(parts.size) { index ->
                         val part = parts[index]
-                        val first = map.binarySearch(part.start).let { if (it < 0) it.inv() else it }
-                        val end = map.binarySearch(part.start + part.count).let { if (it < 0) it.inv() else it }
-                        if (first < end) {
+                        val (first, last, size) = positions[index]
+                        if (size > 0) {
                             Column(Modifier.fillMaxWidth().clickable { showChapters = false; jump(first) }.padding(vertical = 12.dp)) {
                                 Text(stringResource(R.string.part_number, index + 1), style = MaterialTheme.typography.titleMedium,
                                     color = if (index == active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
                                 if (part.title.isNotBlank()) Text(part.title, maxLines = 2,
                                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                Text(stringResource(R.string.part_pages, first + 1, end), style = MaterialTheme.typography.bodySmall)
+                                Text(if (last - first + 1 == size) stringResource(R.string.part_pages, first + 1, last + 1)
+                                    else stringResource(R.string.part_mixed, first + 1, size),
+                                    style = MaterialTheme.typography.bodySmall)
                             }
                             HorizontalDivider()
                         }
@@ -272,7 +242,7 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
 }
 
 @Composable
-private fun PageImage(pages: BookPages, index: Int, size: Int, scale: ContentScale, modifier: Modifier, zoom: ZoomState? = null, onTap: ((Float) -> Unit)? = null) {
+internal fun PageImage(pages: BookPages, index: Int, size: Int, scale: ContentScale, modifier: Modifier, zoom: ZoomState? = null, onTap: ((Float) -> Unit)? = null) {
     var layoutWidth by remember { mutableFloatStateOf(1f) }
     var retry by remember(pages, index) { mutableIntStateOf(0) }
     val result by produceState<Result<Bitmap>?>(null, pages, index, size, retry) {

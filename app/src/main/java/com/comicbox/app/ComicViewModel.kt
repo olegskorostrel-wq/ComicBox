@@ -26,7 +26,10 @@ import java.io.File
 
 enum class BookMode { TRIM, READER, COVER, EDIT_PAGES }
 data class AppendTarget(val id: String, val title: String)
-data class BookSession(val comic: Comic, val pages: BookPages, val mode: BookMode, val target: AppendTarget? = null)
+data class BookSession(val comic: Comic, val pages: BookPages, val mode: BookMode, val target: AppendTarget? = null) {
+    // Keep potentially large drafts in the ViewModel across rotations, outside the saved state Bundle.
+    internal val draft by lazy { PageDraft(comic.pageMap, pages.count) }
+}
 
 class ComicViewModel(application: Application) : AndroidViewModel(application) {
     private val progressWrites = Mutex()
@@ -246,9 +249,8 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (failed) messages.trySend(R.string.import_failed)
     }
-    fun saveImport(excluded: Set<Int>) = operation(R.string.import_failed) {
+    fun saveImport(map: List<Int>) = operation(R.string.import_failed) {
         val current = pending ?: return@operation
-        val map = current.comic.pageMap.filterNot { it in excluded }
         if (map.isEmpty()) return@operation
         val target = session?.target
         if (target == null) repository.commit(current, map)
@@ -302,9 +304,8 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
         setBookProgress(comic.id, ProgressMode.DEFAULT)
         messages.send(R.string.book_deleted)
     }
-    fun savePages(excluded: Set<Int>) = operation(R.string.pages_failed) {
+    fun savePages(map: List<Int>) = operation(R.string.pages_failed) {
         val current = session ?: return@operation
-        val map = (0 until current.pages.count).filterNot { it in excluded }
         repository.updatePages(current.comic, map)
         current.pages.close()
         session = null
