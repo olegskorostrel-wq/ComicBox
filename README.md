@@ -59,7 +59,7 @@ Android-приложение для чтения ZIP/CBZ/PDF и упаковки
 
 Для прямых ссылок на ZIP, CBZ, PDF и отдельные изображения выберите «Скачать файл». Этот режим также ищет файлы и картинки в статическом HTML до 2 МиБ.
 
-Для проверки импорта соберите и установите отладочное приложение и тестовый APK через Gradle (`:app:installDebug :app:installDebugAndroidTest`). На тестовом устройстве выполните `adb shell am instrument -w com.comicbox.app.test/com.comicbox.app.LinkChecks`. Проверки используют локальные ответы без обращения к сайтам.
+Для проверки импорта соберите и установите отладочное приложение и тестовый APK через Gradle (`:app:installDebug :app:installDebugAndroidTest`). На тестовом устройстве выполните `adb shell am instrument -w com.comicbox.app.test/com.comicbox.app.LinkChecks`. Проверки используют локальные ответы без обращения к сайтам. Дополнительную проверку самого JavaScript-сканера можно запустить на компьютере с установленным Playwright и Chromium: `node tools/test_scan_chapter.cjs`. Она использует только синтетические страницы и не скачивает комиксы.
 
 ## Сборка
 

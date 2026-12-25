@@ -70,10 +70,22 @@
     result.images = inside.length ? inside : large;
     if (result.images.length > 500) return { error: "limit" };
 
-    const next = document.querySelector("a[rel~=next], a.next-page, a#next-page, a[aria-label='Next page']") ||
-        Array.from(document.links).find(a => /^(далее|следующая страница|впер[её]д|next( page)?|›|→)$/i.test(a.textContent.trim()));
-    if (next && !/глав[ауые]|chapter|episode|том\s/i.test(next.textContent + " " + next.title))
-        result.next = absolute(next.href);
+    const explicit = Array.from(document.querySelectorAll("a[rel~=next], a.next-page, a#next-page, a[aria-label='Next page']"));
+    const fallback = Array.from(document.links).filter(a => /^(далее|следующая страница|впер[её]д|next( page)?|›|→)$/i.test(a.textContent.trim()));
+    const currentPage = new URL(location.href);
+    currentPage.hash = "";
+    // The first apparent "next" may be a chapter, an ad, or a fragment in the
+    // current page. Reject it locally and continue looking for a valid page link.
+    for (const next of new Set([...explicit, ...fallback])) {
+        if (/глав[ауые]|chapter|episode|том\s/i.test(next.textContent + " " + next.title + " " + (next.getAttribute("aria-label") || ""))) continue;
+        const href = absolute(next.href);
+        if (!href) continue;
+        const destination = new URL(href);
+        destination.hash = "";
+        if (destination.origin !== currentPage.origin || destination.href === currentPage.href) continue;
+        result.next = destination.href;
+        break;
+    }
     const area = document.querySelector(reader);
     let scroller = document.scrollingElement || document.documentElement;
     for (let p = area; p && p !== document.body; p = p.parentElement) {
