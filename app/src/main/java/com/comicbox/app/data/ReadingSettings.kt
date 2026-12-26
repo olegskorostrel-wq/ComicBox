@@ -20,6 +20,10 @@ class ReadingSettings(context: Context) {
     private val preferences = context.getSharedPreferences("reading_settings", Context.MODE_PRIVATE)
     fun sort(): LibrarySort = runCatching { LibrarySort.valueOf(preferences.getString("sort", "ADDED_NEWEST")!!) }.getOrDefault(LibrarySort.ADDED_NEWEST)
     fun global(): Boolean = preferences.getBoolean("remember_page", true)
+    fun translation(id: String): String? = preferences.getString("translation_$id", null)
+    fun setTranslation(id: String, language: String?) {
+        preferences.edit().putString("translation_$id", language).apply()
+    }
     fun overrides(): Map<String, ProgressMode> = preferences.all.mapNotNull { (key, value) ->
         if (!key.startsWith("book_")) null
         else runCatching { key.removePrefix("book_") to ProgressMode.valueOf(value as String) }.getOrNull()

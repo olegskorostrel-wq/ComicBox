@@ -92,6 +92,8 @@ fun BookScreen(
 private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: (String, Int) -> Unit, onBack: () -> Unit) {
     val count = session.comic.pageMap.size
     val pager = rememberPagerState(initialPage = session.comic.lastPos.coerceIn(0 until count)) { count }
+    val translation = rememberTranslation(session) { pager.currentPage }
+    TranslationMenu(translation,pager.currentPage)
     val scope = rememberCoroutineScope()
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var resetZoom by remember { mutableIntStateOf(0) }
@@ -106,8 +108,11 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
     LaunchedEffect(pager.currentPage, panels) {
         if (panels) thumbnails.scrollToItem(pager.currentPage)
     }
-    LaunchedEffect(panels, interaction, dragging, showJump, showChapters) {
-        if (panels && !dragging && !showJump && !showChapters) { delay(3000); panels = false }
+    LaunchedEffect(panels, interaction, dragging, showJump, showChapters, translation.picker, translation.transcript) {
+        if (panels && !dragging && !showJump && !showChapters && !translation.picker && !translation.transcript) {
+            delay(4000)
+            panels = false
+        }
     }
     val configuration = LocalConfiguration.current
     val pageSize = (maxOf(configuration.screenWidthDp, configuration.screenHeightDp) * LocalDensity.current.density).roundToInt().coerceIn(600, 4000)
@@ -151,17 +156,25 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
                 if (active) snapshotFlow { zoom.scale }.collect { zoomScale = it }
             }
             PageImage(session.pages, session.comic.pageMap[position], pageSize, ContentScale.Fit,
-                Modifier.fillMaxSize().clipToBounds(), zoom, onTap = { fraction ->
+                Modifier.fillMaxSize().clipToBounds(), zoom,
+                translatedPage = translation.data.pages[session.comic.pageMap[position]], onTap = { fraction ->
                     interaction++
                     if (zoom.scale <= 1.01f && fraction < .35f) jump(pager.currentPage - 1)
                     else if (zoom.scale <= 1.01f && fraction > .65f) jump(pager.currentPage + 1)
                     else panels = !panels
                 })
         }
+        if (!panels) TranslationStatus(translation,session.comic.pageMap[pager.currentPage],false,
+            Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom=4.dp))
         AnimatedVisibility(panels, Modifier.align(Alignment.TopCenter)) {
             Row(Modifier.fillMaxWidth().background(Color(0xCC121212)).statusBarsPadding().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onBack) { Text(stringResource(R.string.back)) }
                 Text(session.comic.title, maxLines = 1, modifier = Modifier.weight(1f), overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                TextButton(onClick = {
+                    if (translation.language == null) translation.picker = true else translation.change(null)
+                }) {
+                    Text(stringResource(if (translation.language == null) R.string.translate else R.string.translate_active))
+                }
                 if (session.pages.parts.size > 1) {
                     TextButton(onClick = { showChapters = true }) { Text(stringResource(R.string.chapters_list)) }
                 }
@@ -169,6 +182,14 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
         }
         AnimatedVisibility(panels, Modifier.align(Alignment.BottomCenter)) {
         Column(Modifier.fillMaxWidth().background(Color(0xCC121212)).navigationBarsPadding().padding(horizontal = 16.dp)) {
+            if (translation.language != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TranslationStatus(translation,session.comic.pageMap[pager.currentPage],true,Modifier.weight(1f))
+                    TextButton(onClick = { translation.transcript = true }) {
+                        Text(stringResource(R.string.translate_text,translation.language.orEmpty().uppercase()))
+                    }
+                }
+            }
             LazyRow(state = thumbnails, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 itemsIndexed(session.comic.pageMap, key = { _, original -> original }) { position, original ->
                     PageImage(session.pages, original, 100, ContentScale.Fit,
@@ -242,7 +263,9 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
 }
 
 @Composable
-internal fun PageImage(pages: BookPages, index: Int, size: Int, scale: ContentScale, modifier: Modifier, zoom: ZoomState? = null, onTap: ((Float) -> Unit)? = null) {
+internal fun PageImage(pages: BookPages, index: Int, size: Int, scale: ContentScale, modifier: Modifier,
+    zoom: ZoomState? = null, translatedPage: com.comicbox.app.translation.PageTranslation? = null,
+    onTap: ((Float) -> Unit)? = null) {
     var layoutWidth by remember { mutableFloatStateOf(1f) }
     var retry by remember(pages, index) { mutableIntStateOf(0) }
     val result by produceState<Result<Bitmap>?>(null, pages, index, size, retry) {
@@ -267,7 +290,7 @@ internal fun PageImage(pages: BookPages, index: Int, size: Int, scale: ContentSc
                     onTap = { position -> onTap?.invoke(position.x / layoutWidth) },
                     onDoubleTap = { position ->
                         if (zoom.scale > 1.01f) zoom.reset() else zoom.changeScale(2.5f, position)
-                    })), contentScale = scale)
+                    })).translated(translatedPage), contentScale = scale)
             result == null -> CircularProgressIndicator(Modifier.size(24.dp))
             else -> TextButton(onClick = { retry++ }) { Text(stringResource(R.string.page_retry)) }
         }

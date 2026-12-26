@@ -25,12 +25,20 @@ import java.util.zip.ZipOutputStream
 
 /** Run with adb shell am instrument -w com.comicbox.app.test/com.comicbox.app.LinkChecks */
 class LinkChecks : Instrumentation() {
-    override fun onCreate(arguments: Bundle?) { start() }
+    private var translation: String? = null
+    override fun onCreate(arguments: Bundle?) {
+        translation = arguments?.getString("translation")
+        start()
+    }
 
     override fun onStart() {
         val result = Bundle()
         val status = try {
-            runBlocking { withTimeout(60000) { checks(result) } }
+            val mode = translation
+            runBlocking {
+                if (mode == null) withTimeout(60000) { checks(result) }
+                else withTimeout(300000) { translationChecks(targetContext, mode, result) }
+            }
             Activity.RESULT_OK
         } catch (e: Throwable) {
             result.putString("failure", e.stackTraceToString())

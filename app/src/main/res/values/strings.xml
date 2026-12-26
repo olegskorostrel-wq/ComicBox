@@ -160,4 +160,22 @@
     <string name="archive_zip_hint">Расширение .zip добавится автоматически.</string>
     <string name="archive_name_invalid">Введи непустое допустимое название без служебных символов и точки в конце. Слишком длинные названия запрещены.</string>
     <string name="progress_failed">Не удалось сохранить позицию чтения. Проверь свободное место.</string>
+    <string name="translate">Перевод</string>
+    <string name="translate_title">Перевести на русский</string>
+    <string name="translate_hint">При первом запуске понадобится интернет для загрузки языковых пакетов. Текст и картинки обрабатываются на телефоне бесплатно. ML Kit отправляет Google техническую статистику.</string>
+    <string name="translate_active">Оригинал</string>
+    <string name="translate_start">Включить перевод</string>
+    <string name="translate_text">Текст · %1$s</string>
+    <string name="translate_text_title">Перевод страницы %1$d</string>
+    <string name="translate_choose">Сменить язык</string>
+    <string name="translate_idle">Поиск реплик…</string>
+    <string name="translate_wait">Подготовка языковых пакетов…</string>
+    <string name="translate_busy">Перевожу…</string>
+    <string name="translate_problem">Сбой перевода. Нажми для повтора</string>
+    <string name="translate_pack_problem">Пакет недоступен. Проверь сеть и нажми для повтора</string>
+    <string name="translate_empty">Не нашёл реплик для перевода</string>
+    <string name="translate_review">Часть текста оставлена в оригинале</string>
+    <string name="translate_overflow">Не всё поместилось. Читать текст</string>
+    <string name="translate_language">Язык комикса</string>
+    <string name="translate_badge">Переведено с помощью Google Переводчика</string>
 </resources>

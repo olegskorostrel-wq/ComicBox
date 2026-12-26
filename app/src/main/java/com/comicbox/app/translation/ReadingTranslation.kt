@@ -1,0 +1,154 @@
+package com.comicbox.app.translation
+
+import android.os.SystemClock
+import com.comicbox.app.BookSession
+import com.comicbox.app.data.BookPages
+import com.comicbox.app.data.chapterIndex
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
+import kotlin.math.ceil
+
+internal enum class Stage { READING, PACK, TRANSLATING, ERROR, PACK_ERROR }
+internal data class ReaderTranslations(
+    val pages: Map<Int,PageTranslation> = emptyMap(),
+    val stage: Stage = Stage.READING
+)
+
+/** Owned by one open reader and a single language. No bitmap is retained in state. */
+internal class ReadingTranslation(private val session: BookSession, private val language: String) {
+    private val book = session.comic
+    private val parts = session.pages.parts
+    private val fingerprints = mutableMapOf<Int,String>()
+    private val keys = object : AbstractList<TranslationPageKey>() {
+        override val size get() = book.pageMap.size
+        override fun get(index: Int): TranslationPageKey {
+            val original = book.pageMap[index]
+            val part = parts[parts.chapterIndex(original)]
+            val signature = fingerprints.getOrPut(part.start) { fingerprint(part.file) }
+            return TranslationPageKey(book.id, original, signature, "ru", "areas5-ml1-$language", "mlkit1", "fit1")
+        }
+    }
+
+    private val state = MutableStateFlow(ReaderTranslations())
+    val results = state.asStateFlow()
+    private val timings = ArrayDeque<Long>()
+    private var readingSeconds = 5.0
+    private var lastMove = 0L
+    private var previous = -1
+
+    private fun recordMove(position: Int) {
+        val now = SystemClock.elapsedRealtime()
+        if (position == previous + 1 && previous >= 0) {
+            val seconds = (now-lastMove)/1000.0
+            if (seconds in .3..60.0) readingSeconds = readingSeconds*.65 + seconds*.35
+        }
+        lastMove = now
+        previous = position
+    }
+
+    private fun latency(): Double {
+        if (timings.isEmpty()) return 2.0
+        return timings.sorted()[ceil(timings.size*.95).toInt()-1]/1000.0
+    }
+
+    suspend fun run(positions: Flow<Int>) = withContext(Dispatchers.IO) {
+        try {
+            val root = File(parts.first().file.parentFile,"translation")
+            // Reader deletion or cancellation must not re-create a removed book.
+            ensureActive()
+            check(root.isDirectory || root.mkdir())
+            val cache = DiskTranslationCache(root.toPath())
+            val queue = ReadAheadQueue(cache)
+            var engine: LocalTranslator? = null
+            try {
+                positions.distinctUntilChanged().collectLatest { position ->
+                    recordMove(position)
+                    val nearby = keys.subList(maxOf(0,position-1),minOf(keys.size,position+9))
+                    val ready = mutableMapOf<Int,PageTranslation>()
+                    for (key in nearby) {
+                        val value = state.value.pages[key.page] ?: cache.get(key)
+                        if (value != null) ready[key.page] = value
+                    }
+                    state.value = ReaderTranslations(ready.toMap())
+                    try {
+                        while (currentCoroutineContext().isActive) {
+                            queue.move(keys,position,readingSeconds,latency())
+                            val batch = queue.take(3, allowPartial = true) ?: break
+                            try {
+                                for (key in batch.keys) {
+                                    currentCoroutineContext().ensureActive()
+                                    val processor = engine ?: LocalTranslator(language).also { engine = it }
+                                    val start = SystemClock.elapsedRealtime()
+                                    val target = book.pageMap[position] == key.page
+                                    if (target) state.value = ReaderTranslations(ready.toMap(),Stage.READING)
+                                    val regions = recognize(cache,key,processor)
+                                    val hasText = regions.any { it.kind == RegionKind.DIALOGUE || it.kind == RegionKind.CAPTION }
+                                    val before = SystemClock.elapsedRealtime()
+                                    if (hasText) {
+                                        if (target) state.value = ReaderTranslations(ready.toMap(),Stage.PACK)
+                                        withTimeoutOrNull(120000) { processor.prepare(); true } ?: error("Model unavailable")
+                                        if (target) state.value = ReaderTranslations(ready.toMap(),Stage.TRANSLATING)
+                                    }
+                                    val after = SystemClock.elapsedRealtime()
+                                    val translated = processor.translate(regions)
+                                    currentCoroutineContext().ensureActive()
+                                    queue.publish(batch,key,translated)
+                                    ready[key.page] = translated
+                                    state.value = ReaderTranslations(ready.toMap())
+                                    timings.addLast(SystemClock.elapsedRealtime()-start-(after-before))
+                                    if (timings.size > 24) timings.removeFirst()
+                                }
+                            } finally { queue.fail(batch) }
+                        }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) {
+                        val error = if (state.value.stage == Stage.PACK) Stage.PACK_ERROR else Stage.ERROR
+                        state.value = ReaderTranslations(ready.toMap(),error)
+                    }
+                }
+            } finally { engine?.close() }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { state.value = state.value.copy(stage = Stage.ERROR) }
+    }
+
+    private suspend fun recognize(cache: DiskTranslationCache, key: TranslationPageKey,
+        processor: LocalTranslator): List<TextRegion> {
+        val rawKey = key.copy(target="source",translationVersion="raw",layoutVersion="coordinates1")
+        cache.get(rawKey)?.let { raw ->
+            return raw.blocks.map { (id,text) -> TextRegion(id,Placement.read(id).kind,text) } +
+                raw.unresolvedRegionIds.map { TextRegion(it,RegionKind.UNKNOWN,"") }
+        }
+        // Open only the required part, independently of the visible pager's mutex and image caches.
+        val part = parts[parts.chapterIndex(key.page)]
+        val source = BookPages.open(part.file,part.pdf)
+        val bitmap = try { source.image(key.page-part.start,1800) } finally { source.close() }
+        val regions = try { processor.recognize(bitmap) } finally { bitmap.recycle() }
+        currentCoroutineContext().ensureActive()
+        val known = regions.filter { it.kind != RegionKind.UNKNOWN }.associate { it.id to it.source }
+        val uncertain = regions.filter { it.kind == RegionKind.UNKNOWN }.map { it.id }.toSet()
+        cache.put(rawKey,PageTranslation.fromStorage(known,uncertain))
+        return regions
+    }
+}
+
+// Imported chapter files are immutable and private. Sample both ends instead of hashing a whole
+// gigabyte on every open. The book UUID and original index also form part of every cache key.
+private fun fingerprint(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    RandomAccessFile(file,"r").use { input ->
+        val size = input.length()
+        digest.update("$size/${file.lastModified()}".toByteArray())
+        val buf = ByteArray(minOf(32768L,size).toInt())
+        input.readFully(buf)
+        digest.update(buf)
+        if (size > buf.size) {
+            input.seek(size-buf.size)
+            input.readFully(buf)
+            digest.update(buf)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}

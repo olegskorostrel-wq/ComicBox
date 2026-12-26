@@ -301,6 +301,7 @@ class ComicViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun delete(comic: Comic) = operation(R.string.delete_failed) {
         repository.delete(comic)
+        readingSettings.setTranslation(comic.id, null)
         setBookProgress(comic.id, ProgressMode.DEFAULT)
         messages.send(R.string.book_deleted)
     }
