@@ -11,6 +11,7 @@ import java.io.File
 
 /** Opt-in. Use only the synthetic fixtures described in the testing notes. */
 internal suspend fun translationChecks(context: Context, mode: String, result: Bundle) {
+    if (mode in setOf("auto","quality","mixed") || mode.startsWith("public-")) return languageChecks(context,mode,result)
     if (mode == "book") return bookChecks(context,result)
     val fixture = File(context.getExternalFilesDir(null), "synthetic-multilingual.cbz")
     val pages = BookPages.open(fixture,false)
@@ -79,7 +80,8 @@ private suspend fun bookChecks(context: Context, result: Bundle) = coroutineScop
     val comic = repo.commit(staged,staged.comic.pageMap)
     suspend fun exercise(book: Comic, key: String, vararg positions: Int) = coroutineScope {
         val source = repo.openBook(book)
-        val worker = ReadingTranslation(BookSession(book,source,BookMode.READER),"en")
+        val language = if (key == "manual") "en" else AUTO
+        val worker = ReadingTranslation(BookSession(book,source,BookMode.READER),language)
         val current = MutableStateFlow(positions.first())
         val task = launch { worker.run(current) }
         try {
@@ -88,10 +90,12 @@ private suspend fun bookChecks(context: Context, result: Bundle) = coroutineScop
                 current.value = p
                 val id = book.pageMap[p]
                 val state = withTimeout(45000) {
-                    worker.results.first { id in it.pages || it.stage in setOf(Stage.ERROR,Stage.PACK_ERROR) }
+                    worker.results.first { (it.original == id && id in it.pages) || it.stage in setOf(Stage.ERROR,Stage.PACK_ERROR) }
                 }
                 val page = checkNotNull(state.pages[id]) { "Missing page $id: ${state.stage}" }
                 check(page.blocks.size == 2)
+                check(page.languages() == if (language == AUTO) listOf("en") else emptyList<String>())
+                check(state.source.isNotEmpty() && state.original == id)
                 result.putLong("${key}_original_${id}_ms",SystemClock.elapsedRealtime()-start)
                 if (key == "cold" && p == 0) {
                     withTimeout(30000) { worker.results.first { book.pageMap[1] in it.pages } }
@@ -106,6 +110,7 @@ private suspend fun bookChecks(context: Context, result: Bundle) = coroutineScop
         repo.updatePages(comic,order)
         val saved = checkNotNull(repo.dao.getById(comic.id))
         exercise(saved,"cold",0,1,28,2)
+        exercise(saved,"manual",0)
         val reverse = order.take(29).reversed() + order.drop(29)
         repo.updatePages(saved,reverse)
         val reopened = checkNotNull(repo.dao.getById(comic.id))

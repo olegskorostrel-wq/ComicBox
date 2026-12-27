@@ -12,8 +12,8 @@ android {
         applicationId = "com.comicbox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.1.10"
+        versionCode = 12
+        versionName = "0.1.11"
         // Optional smaller test APK for arm64 phones. Default builds still support emulators.
         if (providers.gradleProperty("comicBoxArm64").orNull == "true") {
             ndk { abiFilters += "arm64-v8a" }
@@ -31,6 +31,7 @@ kotlin { jvmToolchain(17) }
 // Translation runs on-device after the user requests language packs.
 dependencies {
     implementation(libs.ml.translate)
+    implementation(libs.ml.language)
     implementation(libs.ml.latin)
     implementation(libs.ml.japanese)
     implementation(libs.ml.chinese)

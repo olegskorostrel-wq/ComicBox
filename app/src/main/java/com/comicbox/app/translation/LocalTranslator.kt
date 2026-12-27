@@ -31,7 +31,7 @@ internal data class Placement(val w: Int, val h: Int, val rect: Rect, val color:
         lettering.left,lettering.top,lettering.right,lettering.bottom).joinToString(",")
     companion object {
         fun read(id: String): Placement {
-            val a = id.split(',').map(String::toInt)
+            val a = id.substringBefore('|').split(',').map(String::toInt)
             require(a.size == 12 && a[0] in 1..4000 && a[1] in 1..4000)
             val rect = Rect(a[2],a[3],a[4],a[5])
             require(Rect(0,0,a[0],a[1]).contains(rect) && !rect.isEmpty)
@@ -42,7 +42,7 @@ internal data class Placement(val w: Int, val h: Int, val rect: Rect, val color:
     }
 }
 
-private suspend fun <T> Task<T>.resultAsync(): T = suspendCancellableCoroutine { continuation ->
+internal suspend fun <T> Task<T>.resultAsync(): T = suspendCancellableCoroutine { continuation ->
     addOnCompleteListener { task ->
         if (task.isSuccessful) continuation.resume(task.result)
         else continuation.resumeWithException(task.exception ?: IllegalStateException("ML task stopped"))
@@ -51,15 +51,16 @@ private suspend fun <T> Task<T>.resultAsync(): T = suspendCancellableCoroutine {
 
 internal class LocalTranslator(private val language: String) : Closeable {
     init { require(language in sourceLanguages) }
-    private val recognizer = when (language) {
+    private val ocr = lazy { when (language) {
         "ja" -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
         "zh" -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
         "ko" -> TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
         "hi" -> TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
         else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
-    private val translator = Translation.getClient(TranslatorOptions.Builder()
-        .setSourceLanguage(language).setTargetLanguage("ru").build())
+    } }
+    private val model = lazy { Translation.getClient(TranslatorOptions.Builder()
+        .setSourceLanguage(language).setTargetLanguage("ru").build()) }
+    private val translator by model
     private var ready = false
 
     suspend fun prepare() {
@@ -68,30 +69,72 @@ internal class LocalTranslator(private val language: String) : Closeable {
         ready = true
     }
 
-    suspend fun recognize(page: Bitmap): List<TextRegion> {
+    suspend fun recognize(page: Bitmap) = recognize(page, SpeechAreas.find(page))
+
+    suspend fun recognize(page: Bitmap, areas: List<Area>, evidence: List<LineEvidence> = emptyList()): List<TextRegion> {
         val regions = mutableListOf<TextRegion>()
-        for (area in SpeechAreas.find(page)) {
+        for (area in areas) {
             currentCoroutineContext().ensureActive()
             val input = SpeechAreas.crop(page,area)
             val vertical = area.vertical && (language == "ja" || language == "zh")
             // Supersample narrow normalized columns to retain small kana and repeated glyphs.
-            val crop = if ((vertical || language == "zh") && input.width <= 720 && input.height <= 1200) {
+            val crop = if (area.rect.height() < 76 && input.width <= 600) {
+                Bitmap.createScaledBitmap(input,input.width*2,input.height*2,true).also { input.recycle() }
+            } else if ((vertical || language == "zh") && input.width <= 720 && input.height <= 1200) {
                 Bitmap.createScaledBitmap(input,input.width*3/2,input.height*3/2,true).also { input.recycle() }
             } else input
-            val (text,confident) = read(crop,vertical)
-            // A second pass at a different resolution must agree before showing uncertain text.
-            val verified = confident || (matchesScript(text) && area.rect.width() <= 688 && area.rect.height() <= 1168 &&
+            val primary = read(crop,vertical)
+            val (candidate,confident) = if (!primary.second && area.rect.height() < 100) {
+                val r = area.rect
+                val original = Bitmap.createBitmap(page,r.left,r.top,r.width(),r.height())
+                val alternative = read(original,vertical)
+                if (alternative.second && matchesScript(alternative.first)) alternative else primary
+            } else primary
+            val support = evidence.filter { area.rect.contains(it.box.centerX(),it.box.centerY()) }
+                .sortedBy { it.box.top }
+            val full = support.joinToString(" ") { it.text }
+            val agreement = sameLetters(candidate,full)
+            // Cropping can confuse similar glyphs. In transcript-only regions prefer well-read
+            // original lines to a low-resolution rescan, without painting over the original.
+            val rawLetters = full.filter(Char::isLetterOrDigit).lowercase()
+            val rescanned = candidate.filter(Char::isLetterOrDigit).lowercase()
+            val preferFull = !area.overlay && rawLetters.length >= 12 && rawLetters.length == rescanned.length &&
+                support.any { it.text.count(Char::isLetter) >= 5 && it.confidence >= .80f } &&
+                rawLetters.indices.count { rawLetters[it] != rescanned[it] } <= 1 && matchesScript(full)
+            val text = if (preferFull) full else candidate
+            val verified = preferFull || confident || agreement || (matchesScript(text) && area.rect.width() <= 688 && area.rect.height() <= 1168 &&
                 verify(page,area,vertical,text))
             val kind = if (!verified || !matchesScript(text))
                 RegionKind.UNKNOWN else SpeechAreas.classify(area,text)
-            val key = Placement(page.width,page.height,area.rect,area.color,kind,area.lettering)
+            val key = Placement(page.width,page.height,area.rect,if (area.overlay) area.color else 0,kind,area.lettering)
             regions.add(TextRegion(key.id(),kind,text))
         }
         return regions
     }
 
+    data class LineEvidence(val box: Rect,val text: String,val confidence: Float)
+    suspend fun locate(page: Bitmap): List<LineEvidence> {
+        // The borrowed full image must remain valid until the native task finishes.
+        val blocks = withContext(NonCancellable) {
+            ocr.value.process(InputImage.fromBitmap(page,0)).resultAsync().textBlocks
+        }
+        return blocks.filter { block ->
+            val text = block.text.trim()
+            val letters = text.filter(Char::isLetter)
+            letters.length >= 2 && !letters.all(Char::isUpperCase) &&
+                block.lines.any { it.confidence >= .45f }
+        }.mapNotNull { block ->
+            block.boundingBox?.let { LineEvidence(it,block.text.replace('\n',' '),block.lines.map { line -> line.confidence }.average().toFloat()) }
+        }.take(48)
+    }
+
+    private fun sameLetters(a: String,b: String): Boolean {
+        fun normalize(s: String) = s.filter(Char::isLetterOrDigit).lowercase()
+        return a.count(Char::isLetter) >= 4 && normalize(a) == normalize(b)
+    }
+
     private suspend fun read(crop: Bitmap, vertical: Boolean): Pair<String,Boolean> {
-        val task = recognizer.process(InputImage.fromBitmap(crop,0))
+        val task = ocr.value.process(InputImage.fromBitmap(crop,0))
         task.addOnCompleteListener { crop.recycle() }
         val lines = task.resultAsync().textBlocks.flatMap { it.lines }
         val sorted = if (vertical) lines.sortedByDescending { it.boundingBox?.centerX() }
@@ -104,7 +147,8 @@ internal class LocalTranslator(private val language: String) : Closeable {
         val input = SpeechAreas.crop(page,area)
         val scaled = Bitmap.createScaledBitmap(input,input.width*9/10,input.height*9/10,true)
         input.recycle()
-        return read(scaled,vertical).first == text
+        val second = read(scaled,vertical).first
+        return second == text || sameLetters(second,text)
     }
 
     // A selected CJK recognizer can also emit Latin lookalikes on an unrelated page.
@@ -143,7 +187,7 @@ internal class LocalTranslator(private val language: String) : Closeable {
     }
 
     override fun close() {
-        recognizer.close()
-        translator.close()
+        if (ocr.isInitialized()) ocr.value.close()
+        if (model.isInitialized()) model.value.close()
     }
 }

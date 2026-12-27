@@ -162,7 +162,7 @@
     <string name="progress_failed">Не удалось сохранить позицию чтения. Проверь свободное место.</string>
     <string name="translate">Перевод</string>
     <string name="translate_title">Перевести на русский</string>
-    <string name="translate_hint">При первом запуске понадобится интернет для загрузки языковых пакетов. Текст и картинки обрабатываются на телефоне бесплатно. ML Kit отправляет Google техническую статистику.</string>
+    <string name="translate_hint">ComicBox сам определит язык по репликам. Для загрузки языковых пакетов нужен интернет. Перевод бесплатный и работает на телефоне. ML Kit отправляет Google техническую статистику.</string>
     <string name="translate_active">Оригинал</string>
     <string name="translate_start">Включить перевод</string>
     <string name="translate_text">Текст · %1$s</string>
@@ -175,7 +175,10 @@
     <string name="translate_pack_problem">Пакет недоступен. Проверь сеть и нажми для повтора</string>
     <string name="translate_empty">Не нашёл реплик для перевода</string>
     <string name="translate_review">Часть текста оставлена в оригинале</string>
-    <string name="translate_overflow">Не всё поместилось. Читать текст</string>
+    <string name="translate_overflow">Показать весь текст</string>
     <string name="translate_language">Язык комикса</string>
+    <string name="translate_auto">Определять автоматически</string>
+    <string name="translate_uncertain">Язык не определён. Можно выбрать вручную.</string>
+    <string name="translate_identified">Авто · %1$s</string>
     <string name="translate_badge">Переведено с помощью Google Переводчика</string>
 </resources>

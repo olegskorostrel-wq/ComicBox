@@ -34,7 +34,7 @@ import com.comicbox.app.translation.*
 import kotlinx.coroutines.launch
 
 internal class TranslationUi(val session: BookSession, private val settings: ReadingSettings) {
-    var language by mutableStateOf(settings.translation(session.comic.id)?.takeIf { it in sourceLanguages })
+    var language by mutableStateOf(settings.translation(session.comic.id)?.takeIf { it == AUTO || it in sourceLanguages })
         private set
     var picker by mutableStateOf(false)
     var transcript by mutableStateOf(false)
@@ -72,7 +72,8 @@ internal fun TranslationMenu(ui: TranslationUi, position: Int) {
     val code = ui.language
     val current = ui.data.pages[ui.session.comic.pageMap[position]]
     if (ui.picker) {
-        var selected by remember { mutableStateOf(code ?: "en") }
+        var selected by remember { mutableStateOf(code ?: AUTO) }
+        val choices = linkedMapOf(AUTO to stringResource(R.string.translate_auto)) + sourceLanguages
         var expanded by remember { mutableStateOf(false) }
         AlertDialog(onDismissRequest = { ui.picker = false },
             title = { Text(stringResource(R.string.translate_title)) },
@@ -82,12 +83,12 @@ internal fun TranslationMenu(ui: TranslationUi, position: Int) {
                     Text(stringResource(R.string.translate_language), style = MaterialTheme.typography.labelLarge)
                     Box {
                         OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
-                            Text(sourceLanguages.getValue(selected),Modifier.weight(1f))
+                            Text(choices.getValue(selected),Modifier.weight(1f))
                             Text("▾")
                         }
                         DropdownMenu(expanded, onDismissRequest = { expanded = false },
                             modifier = Modifier.heightIn(max = 300.dp)) {
-                            sourceLanguages.forEach { (key,title) ->
+                            choices.forEach { (key,title) ->
                                 DropdownMenuItem(text = { Text(title) }, onClick = { selected = key; expanded = false })
                             }
                         }
@@ -102,9 +103,22 @@ internal fun TranslationMenu(ui: TranslationUi, position: Int) {
             title = { Text(stringResource(R.string.translate_text_title, position+1)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (code == AUTO && current != null) {
+                        val detected = current.languages().mapNotNull { sourceLanguages[it] }
+                        Text(if (detected.isEmpty()) stringResource(R.string.translate_uncertain)
+                            else stringResource(R.string.translate_identified,detected.joinToString(", ")),
+                            color=MaterialTheme.colorScheme.primary)
+                    }
                     LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        items(current?.blocks?.values?.toList().orEmpty()) {
-                            Text(it,style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurface)
+                        items(current?.blocks?.entries?.toList().orEmpty()) { entry ->
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(entry.value,style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurface)
+                                if (ui.data.original == ui.session.comic.pageMap[position]) {
+                                    ui.data.source[entry.key]?.let { raw ->
+                                        Text(raw,style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
                         }
                     }
                     if (current == null || current.blocks.isEmpty() || current.needsReview) Text(status(ui,current))
@@ -155,6 +169,7 @@ internal fun TranslationStatus(ui: TranslationUi, original: Int, panels: Boolean
 private data class Lettering(val box: Placement, val layout: StaticLayout, val fill: Paint)
 
 private fun fit(box: Placement, text: String): Lettering? {
+    if (box.color == 0) return null
     val rect = box.lettering
     val color = box.color
     val brightness = android.graphics.Color.red(color)*299 + android.graphics.Color.green(color)*587 +

@@ -9,7 +9,7 @@ import kotlin.math.*
 
 /** Coordinates refer to the oriented image, never to the screen or the pager. */
 internal data class Area(val rect: Rect, val color: Int, val caption: Boolean, val vertical: Boolean,
-    val lettering: Rect)
+    val lettering: Rect, val overlay: Boolean = true)
 
 /**
  * Conservative fast path for flat balloons and caption boxes. An unbounded or
@@ -134,6 +134,49 @@ internal object SpeechAreas {
             if (result.size >= 64) break
         }
         return result.sortedBy { it.rect.top }
+    }
+
+    // Thin tails and hand-drawn frames can break contour detection. Recover only blocks
+    // with a mostly uniform margin. Never cover a drawing on OCR evidence alone.
+    fun fromLines(page: Bitmap, boxes: List<Rect>): List<Area> {
+        val bounds = Rect(0,0,page.width,page.height)
+        val candidates = mutableListOf<Rect>()
+        for (box in boxes.sortedBy { it.top }) {
+            val r = Rect(box)
+            if (!bounds.contains(r) || r.width() < 12 || r.height() < 9) continue
+            val adjacent = candidates.lastOrNull { a ->
+                val overlap = min(a.right,r.right)-max(a.left,r.left)
+                overlap > min(a.width(),r.width())*.55 && r.top-a.bottom < min(a.height(),r.height())*.85
+            }
+            if (adjacent == null) candidates.add(r) else adjacent.union(r)
+        }
+        val result = mutableListOf<Area>()
+        for (box in candidates) {
+            val r = Rect(box).apply { inset(-3,-3) }
+            if (!bounds.contains(r) || r.width()*r.height() > page.width*page.height/6 ||
+                result.any { Rect.intersects(it.rect,r) }) continue
+            val w = r.width()
+            val h = r.height()
+            val pixels = IntArray(w*h)
+            page.getPixels(pixels,0,w,r.left,r.top,w,h)
+            val samples = pixels.filterIndexed { i,_ -> i%5 == 0 }
+            fun median(channel: (Int) -> Int) = samples.map(channel).sorted()[samples.size/2]
+            val background = Color.rgb(median(Color::red),median(Color::green),median(Color::blue))
+            if (diff(background,Color.WHITE) > 110 && diff(background,Color.BLACK) > 85) continue
+            var dark = 0
+            var border = 0
+            var flat = 0
+            for (i in pixels.indices) {
+                if (diff(background,pixels[i]) < 22) flat++
+                if (diff(background,pixels[i]) < 65) continue
+                dark++
+                if (i%w == 0 || i%w == w-1 || i/w == 0 || i/w == h-1) border++
+            }
+            if (flat < w*h*.38 || dark !in (w*h/30)..(w*h/2)) continue
+            // The transcript can still show a line touching a contour, with no paint on the artwork.
+            result.add(Area(r,background,false,h > w*1.45,r,flat >= w*h*.58 && border <= (w+h)/40))
+        }
+        return result
     }
 
     private fun diff(a: Int,b: Int) = maxOf(abs(Color.red(a)-Color.red(b)),

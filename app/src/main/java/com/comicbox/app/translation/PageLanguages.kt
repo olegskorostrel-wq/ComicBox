@@ -1,0 +1,141 @@
+package com.comicbox.app.translation
+
+import android.graphics.Bitmap
+import com.google.mlkit.nl.languageid.LanguageIdentification
+import com.google.mlkit.nl.languageid.LanguageIdentificationOptions
+import java.io.Closeable
+
+internal const val AUTO = "auto"
+internal fun TextRegion.code() = id.substringAfter('|',"")
+internal fun PageTranslation.languages() = (blocks.keys + unresolvedRegionIds)
+    .map { it.substringAfter('|',"") }.filter { it in sourceLanguages }.distinct()
+
+/** Keep only two active language packs. OCR clients are separate and do not download translators. */
+internal class PageLanguages(private val mode: String) : Closeable {
+    private val identifier = lazy {
+        LanguageIdentification.getClient(LanguageIdentificationOptions.Builder().setConfidenceThreshold(.08f).build())
+    }
+    private val readers = mutableMapOf<String,LocalTranslator>()
+    private val models = LinkedHashMap<String,LocalTranslator>(3,.75f,true)
+    private var preferred = "en"
+
+    private fun model(code: String): LocalTranslator {
+        models[code]?.let { return it }
+        if (models.size == 2) models.remove(models.keys.first())?.close()
+        return LocalTranslator(code).also { models[code] = it }
+    }
+
+    private suspend fun latin(text: String): String? {
+        val letters = text.count(Char::isLetter)
+        if (letters < 6 || text.count { it.isLetter() && Character.UnicodeScript.of(it.code) ==
+                Character.UnicodeScript.LATIN } < letters*.85) return null
+        val ranks = identifier.value.identifyPossibleLanguages(text).resultAsync().sortedByDescending { it.confidence }
+        val best = ranks.firstOrNull() ?: return null
+        if (best.confidence < (if (letters < 12) .78f else .55f) ||
+            best.confidence - (ranks.getOrNull(1)?.confidence ?: 0f) < .20f) return null
+        return best.languageTag.takeIf { it in sourceLanguages && it !in listOf("ja","zh","ko","hi") }
+    }
+
+    private fun native(region: TextRegion, code: String): Boolean {
+        if (region.kind == RegionKind.UNKNOWN) return false
+        val text = region.source
+        val count = text.count(Char::isLetter)
+        if (count < 2) return false
+        val kana = text.count { it in '\u3041'..'\u3096' || it in '\u30a1'..'\u30fa' }
+        val han = text.count { it in '\u3400'..'\u9fff' }
+        return when (code) {
+            "ja" -> kana >= 2 && kana+han >= count*.65
+            "zh" -> han >= 3 && han >= count*.80 && kana == 0
+            "ko" -> text.count { it in '\uac00'..'\ud7af' } >= maxOf(2,count*2/3)
+            "hi" -> text.count { it in '\u0900'..'\u097f' } >= maxOf(3,count*2/3)
+            else -> false
+        }
+    }
+
+    suspend fun recognize(page: Bitmap): List<TextRegion> {
+        val primary = SpeechAreas.find(page)
+        val evidence = mutableMapOf<String,List<LocalTranslator.LineEvidence>>()
+        val areas = if (primary.isEmpty()) {
+            val scripts = if (mode == AUTO) listOf("en","ja") else listOf(mode)
+            val boxes = scripts.flatMap { code ->
+                readers.getOrPut(code) { LocalTranslator(code) }.locate(page).also { evidence[code] = it }.map { it.box }
+            }
+            SpeechAreas.fromLines(page,boxes)
+        } else primary
+        suspend fun read(code: String, indices: List<Int>) =
+            readers.getOrPut(code) { LocalTranslator(code) }.recognize(page,indices.map { areas[it] },evidence[code].orEmpty())
+        if (mode != AUTO) return read(mode,areas.indices.toList())
+        val chosen = arrayOfNulls<TextRegion>(areas.size)
+        val latinCandidates = mutableMapOf<Int,TextRegion>()
+        val hanCandidates = mutableMapOf<Int,TextRegion>()
+        fun choose(i: Int,r: TextRegion,code: String) {
+            chosen[i] = r.copy(id = r.id+"|"+code)
+        }
+        // Previous page chooses the order of probes only. Never copy a language onto unseen text.
+        for (code in listOf(preferred,"en","ko","ja","zh","hi").distinct()) {
+            val indices = areas.indices.filter { chosen[it] == null }
+            if (indices.isEmpty()) break
+            val results = read(code,indices)
+            for ((j,r) in results.withIndex()) {
+                val i = indices[j]
+                if (r.kind == RegionKind.SFX) { chosen[i] = r; continue }
+                if (r.kind == RegionKind.UNKNOWN) continue
+                when {
+                    code == "en" -> {
+                        latinCandidates[i] = r
+                        latin(r.source)?.let { choose(i,r,it) }
+                    }
+                    code == "zh" && native(r,code) -> hanCandidates[i] = r
+                    native(r,code) -> choose(i,r,code)
+                }
+            }
+        }
+        val japanese = chosen.any { it?.code() == "ja" }
+        // Han alone can occur in either language. Require independent language evidence.
+        for ((i,r) in hanCandidates) if (chosen[i] == null) {
+            val match = identifier.value.identifyPossibleLanguages(r.source).resultAsync().maxByOrNull { it.confidence }
+            if (match != null && match.languageTag.startsWith("zh") && match.confidence >= .55f &&
+                (!japanese || r.source.count(Char::isLetter) >= 6)) choose(i,r,"zh")
+        }
+        val latinBlocks = latinCandidates.filterKeys { chosen[it] == null || chosen[it]?.code() !in listOf("ja","zh","hi","ko") }
+        val context = latinBlocks.keys.mapNotNull { chosen[it]?.code() }.distinct()
+        if (latinBlocks.size >= 2 && context.size <= 1) {
+            val combined = latin(latinBlocks.values.joinToString(" ") { it.source })
+            if (combined != null && (context.isEmpty() || combined == context.single())) {
+                for ((i,r) in latinBlocks) if (chosen[i] == null && r.source.count(Char::isLetter) >= 5) choose(i,r,combined)
+            }
+        }
+        chosen.filterNotNull().map { it.code() }.filter { it in sourceLanguages }.groupingBy { it }
+            .eachCount().maxByOrNull { it.value }?.key?.let { preferred = if (it in listOf("ja","ko","hi")) it else "en" }
+        return areas.mapIndexed { i,area ->
+            chosen[i] ?: TextRegion(Placement(page.width,page.height,area.rect,area.color,
+                RegionKind.UNKNOWN,area.lettering).id(),RegionKind.UNKNOWN,"")
+        }
+    }
+
+    private fun groups(regions: List<TextRegion>) = regions.filter {
+        it.kind == RegionKind.CAPTION || it.kind == RegionKind.DIALOGUE
+    }.groupBy { if (mode == AUTO) it.code() else mode }
+
+    suspend fun prepare(regions: List<TextRegion>) {
+        for (code in groups(regions).keys) model(code).prepare()
+    }
+
+    suspend fun translate(regions: List<TextRegion>): PageTranslation {
+        val unknown = regions.filter { it.kind == RegionKind.UNKNOWN }.map { it.id }.toMutableSet()
+        val out = mutableMapOf<String,String>()
+        for ((code,group) in groups(regions)) {
+            val value = model(code).translate(group)
+            out.putAll(value.blocks)
+            unknown.addAll(value.unresolvedRegionIds)
+        }
+        val ordered = regions.mapNotNull { r -> out[r.id]?.let { r.id to it } }.toMap()
+        return PageTranslation.fromStorage(ordered,unknown)
+    }
+
+    override fun close() {
+        readers.values.forEach { it.close() }
+        models.values.forEach { it.close() }
+        if (identifier.isInitialized()) identifier.value.close()
+    }
+}

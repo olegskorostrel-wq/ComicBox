@@ -13,6 +13,7 @@ mlTranslate = "17.0.3"
 mlRecognition = "16.0.1"
 
 [libraries]
+ml-language = { module = "com.google.mlkit:language-id", version = "17.0.6" }
 ml-translate = { module = "com.google.mlkit:translate", version.ref = "mlTranslate" }
 ml-latin = { module = "com.google.mlkit:text-recognition", version.ref = "mlRecognition" }
 ml-japanese = { module = "com.google.mlkit:text-recognition-japanese", version.ref = "mlRecognition" }

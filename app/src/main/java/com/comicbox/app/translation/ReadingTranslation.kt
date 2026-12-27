@@ -14,7 +14,9 @@ import kotlin.math.ceil
 internal enum class Stage { READING, PACK, TRANSLATING, ERROR, PACK_ERROR }
 internal data class ReaderTranslations(
     val pages: Map<Int,PageTranslation> = emptyMap(),
-    val stage: Stage = Stage.READING
+    val stage: Stage = Stage.READING,
+    val original: Int = -1,
+    val source: Map<String,String> = emptyMap()
 )
 
 /** Owned by one open reader and a single language. No bitmap is retained in state. */
@@ -28,7 +30,8 @@ internal class ReadingTranslation(private val session: BookSession, private val 
             val original = book.pageMap[index]
             val part = parts[parts.chapterIndex(original)]
             val signature = fingerprints.getOrPut(part.start) { fingerprint(part.file) }
-            return TranslationPageKey(book.id, original, signature, "ru", "areas5-ml1-$language", "mlkit1", "fit1")
+            val version = if (language == AUTO) "areas6-auto2" else "areas5-ml1-$language"
+            return TranslationPageKey(book.id, original, signature, "ru", version, "mlkit1", "fit1")
         }
     }
 
@@ -62,7 +65,7 @@ internal class ReadingTranslation(private val session: BookSession, private val 
             check(root.isDirectory || root.mkdir())
             val cache = DiskTranslationCache(root.toPath())
             val queue = ReadAheadQueue(cache)
-            var engine: LocalTranslator? = null
+            var engine: PageLanguages? = null
             try {
                 positions.distinctUntilChanged().collectLatest { position ->
                     recordMove(position)
@@ -72,7 +75,12 @@ internal class ReadingTranslation(private val session: BookSession, private val 
                         val value = state.value.pages[key.page] ?: cache.get(key)
                         if (value != null) ready[key.page] = value
                     }
-                    state.value = ReaderTranslations(ready.toMap())
+                    val current = keys[position]
+                    var source = cache.get(rawKey(current))?.blocks.orEmpty()
+                    fun emitPage(stage: Stage = Stage.READING) {
+                        state.value = ReaderTranslations(ready.toMap(),stage,current.page,source)
+                    }
+                    emitPage()
                     try {
                         while (currentCoroutineContext().isActive) {
                             queue.move(keys,position,readingSeconds,latency())
@@ -80,24 +88,28 @@ internal class ReadingTranslation(private val session: BookSession, private val 
                             try {
                                 for (key in batch.keys) {
                                     currentCoroutineContext().ensureActive()
-                                    val processor = engine ?: LocalTranslator(language).also { engine = it }
+                                    val processor = engine ?: PageLanguages(language).also { engine = it }
                                     val start = SystemClock.elapsedRealtime()
                                     val target = book.pageMap[position] == key.page
-                                    if (target) state.value = ReaderTranslations(ready.toMap(),Stage.READING)
                                     val regions = recognize(cache,key,processor)
+                                    if (target) source = regions.associate { it.id to it.source }
+                                    // Never trigger an unrelated language download merely by looking ahead.
+                                    if (!target && language == AUTO && regions.any {
+                                        it.code() in sourceLanguages && it.code() !in ready[current.page]?.languages().orEmpty()
+                                    }) return@collectLatest
                                     val hasText = regions.any { it.kind == RegionKind.DIALOGUE || it.kind == RegionKind.CAPTION }
                                     val before = SystemClock.elapsedRealtime()
                                     if (hasText) {
-                                        if (target) state.value = ReaderTranslations(ready.toMap(),Stage.PACK)
-                                        withTimeoutOrNull(120000) { processor.prepare(); true } ?: error("Model unavailable")
-                                        if (target) state.value = ReaderTranslations(ready.toMap(),Stage.TRANSLATING)
+                                        if (target) emitPage(Stage.PACK)
+                                        withTimeoutOrNull(120000) { processor.prepare(regions); true } ?: error("Model unavailable")
+                                        if (target) emitPage(Stage.TRANSLATING)
                                     }
                                     val after = SystemClock.elapsedRealtime()
                                     val translated = processor.translate(regions)
                                     currentCoroutineContext().ensureActive()
                                     queue.publish(batch,key,translated)
                                     ready[key.page] = translated
-                                    state.value = ReaderTranslations(ready.toMap())
+                                    emitPage()
                                     timings.addLast(SystemClock.elapsedRealtime()-start-(after-before))
                                     if (timings.size > 24) timings.removeFirst()
                                 }
@@ -106,7 +118,7 @@ internal class ReadingTranslation(private val session: BookSession, private val 
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) {
                         val error = if (state.value.stage == Stage.PACK) Stage.PACK_ERROR else Stage.ERROR
-                        state.value = ReaderTranslations(ready.toMap(),error)
+                        emitPage(error)
                     }
                 }
             } finally { engine?.close() }
@@ -114,9 +126,12 @@ internal class ReadingTranslation(private val session: BookSession, private val 
         catch (_: Exception) { state.value = state.value.copy(stage = Stage.ERROR) }
     }
 
+    private fun rawKey(key: TranslationPageKey) =
+        key.copy(target="source",translationVersion="raw",layoutVersion="coordinates1")
+
     private suspend fun recognize(cache: DiskTranslationCache, key: TranslationPageKey,
-        processor: LocalTranslator): List<TextRegion> {
-        val rawKey = key.copy(target="source",translationVersion="raw",layoutVersion="coordinates1")
+        processor: PageLanguages): List<TextRegion> {
+        val rawKey = rawKey(key)
         cache.get(rawKey)?.let { raw ->
             return raw.blocks.map { (id,text) -> TextRegion(id,Placement.read(id).kind,text) } +
                 raw.unresolvedRegionIds.map { TextRegion(it,RegionKind.UNKNOWN,"") }

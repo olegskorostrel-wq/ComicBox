@@ -44,6 +44,8 @@ import com.comicbox.app.BookMode
 import com.comicbox.app.BookSession
 import com.comicbox.app.R
 import com.comicbox.app.data.BookPages
+import com.comicbox.app.translation.AUTO
+import com.comicbox.app.translation.languages
 import com.comicbox.app.data.chapterIndex
 import com.comicbox.app.data.positions
 import kotlinx.coroutines.CancellationException
@@ -186,7 +188,13 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TranslationStatus(translation,session.comic.pageMap[pager.currentPage],true,Modifier.weight(1f))
                     TextButton(onClick = { translation.transcript = true }) {
-                        Text(stringResource(R.string.translate_text,translation.language.orEmpty().uppercase()))
+                        val langs = translation.data.pages[session.comic.pageMap[pager.currentPage]]?.languages().orEmpty()
+                        val label = if (translation.language == AUTO) when (langs.size) {
+                            0 -> "Авто"
+                            1 -> langs.first().uppercase()
+                            else -> "Авто +"
+                        } else translation.language.orEmpty().uppercase()
+                        Text(stringResource(R.string.translate_text,label))
                     }
                 }
             }
