@@ -34,8 +34,8 @@ internal class ReadingTranslation(private val session: BookSession, private val 
             val original = book.pageMap[index]
             val part = parts[parts.chapterIndex(original)]
             val signature = fingerprints.getOrPut(part.start) { fingerprint(part.file) }
-            val version = "scan8-$language"
-            return TranslationPageKey(book.id, original, signature, "ru", version, "mlkit1", "fit2")
+            val version = if (language == AUTO || language == "zh") "scan10-$language" else "scan9-edge-$language"
+            return TranslationPageKey(book.id, original, signature, "ru", version, "mlkit2", "fit2")
         }
     }
 

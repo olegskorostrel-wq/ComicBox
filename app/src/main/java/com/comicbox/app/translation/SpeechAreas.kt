@@ -129,7 +129,14 @@ internal object SpeechAreas {
                 }
             val lettering = if (safe && room.width() > padded.width()) toPage(room) else rect
             if (result.none { Rect.intersects(it.rect,rect) || Rect.intersects(it.lettering,lettering) }) {
-                result.add(Area(rect,color,caption,vertical,lettering))
+                // A slow gradient can pass the component tolerance while a solid
+                // rectangle across a tall column would still be clearly visible.
+                val uniform = !vertical || (padded.top until padded.bottom step 3).all { y ->
+                    listOf(padded.left,padded.right-1).all { x ->
+                        diff(pixels[(top+y)*w+left+x],color) < 9
+                    }
+                }
+                result.add(Area(rect,color,caption,vertical,lettering,uniform))
             }
             if (result.size >= 64) break
         }
@@ -154,7 +161,10 @@ internal object SpeechAreas {
         val result = mutableListOf<Area>()
         for (box in candidates) {
             val r = Rect(box).apply { inset(-3,-3) }
-            if (!bounds.contains(r) || r.width()*r.height() > page.width*page.height/6 ||
+            val clipped = !bounds.contains(r)
+            // Evidence touching the physical page edge remains readable. Never
+            // infer permission to paint from a clipped margin.
+            if (!r.intersect(bounds) || r.width()*r.height() > page.width*page.height/6 ||
                 result.any { Rect.intersects(it.rect,r) }) continue
             val w = r.width()
             val h = r.height()
@@ -176,9 +186,10 @@ internal object SpeechAreas {
                 if (i%w == 0 || i%w == w-1 || i/w == 0 || i/w == h-1) border++
             }
             // Text may be readable on gradients or halftones without being safe to erase.
-            val mask = neutral && dark in (w*h/30)..(w*h/2) && flat >= w*h*.58 && border <= (w+h)/40 &&
+            val mask = !clipped && neutral && dark in (w*h/30)..(w*h/2) && flat >= w*h*.58 && border <= (w+h)/40 &&
                 cleanEdge >= (2*w+2*h-4)*.96
-            result.add(Area(r,background,false,h > w*1.45,r,mask))
+            val vertical = h > w*1.45
+            result.add(Area(r,background,false,vertical,r,mask && !vertical))
         }
         return result
     }
@@ -233,7 +244,7 @@ internal object SpeechAreas {
             stack.forEach { box.union(it) }
             val padding = max(3,box.width()/4)
             box.inset(-padding,-padding)
-            if (box.height() < box.width()*2 || !Rect(0,0,w,h).contains(box)) null
+            if (box.height() < box.width()*2 || !box.intersect(0,0,w,h)) null
             else {
                 // Kana may have detached strokes, unlike a contiguous Han glyph.
                 // Extend across those strokes until a blank gap or a panel edge.
@@ -287,6 +298,45 @@ internal object SpeechAreas {
             eraseColor(Color.WHITE)
             setPixels(pixels,0,w,16,16,w,h)
         }
+    }
+
+    // Repack regularly spaced upright characters for horizontal OCR. Work on
+    // the normalized copy only. Reject uneven lines and ambiguous segmentation.
+    fun horizontalStrip(input: Bitmap): Pair<Bitmap,Int>? {
+        val w = input.width-32
+        val h = input.height-32
+        if (w !in 12..220 || h < w*2 || h > 1800) return null
+        val ink = IntArray(w*h)
+        input.getPixels(ink,0,w,16,16,w,h)
+        val spans = mutableListOf<IntRange>()
+        var start = -1
+        var end = -1
+        for (y in 0 until h) {
+            if ((0 until w).count { ink[it+y*w] == Color.BLACK } < max(2,w/30)) continue
+            if (start >= 0 && y-end > max(3,w/7)) {
+                spans.add(start..end)
+                start = -1
+            }
+            if (start < 0) start = y
+            end = y
+        }
+        if (start >= 0) spans.add(start..end)
+        if (spans.size !in 3..24) return null
+        val centers = spans.map { (it.first+it.last)/2 }
+        val steps = centers.zipWithNext { a,b -> b-a }
+        val pitch = steps.sorted()[steps.size/2]
+        if (pitch < w*.58 || pitch > w*1.65 || steps.any { abs(it-pitch) > pitch*.28 }) return null
+        val cell = max(w,pitch)
+        if (cell*spans.size > 2000) return null
+        val out = Bitmap.createBitmap(cell*spans.size+32,cell+32,Bitmap.Config.ARGB_8888)
+        out.eraseColor(Color.WHITE)
+        val canvas = android.graphics.Canvas(out)
+        for ((i,span) in spans.withIndex()) {
+            val rect = Rect(16,16+span.first,16+w,17+span.last)
+            val target = Rect(rect).apply { offsetTo(16+cell*i+(cell-w)/2,16+(cell-height())/2) }
+            canvas.drawBitmap(input,rect,target,null)
+        }
+        return out to spans.size
     }
 
     val sound = Regex("(?i)^(?:B+O+M+|B+A+M+|CR+A+SH+|POW+|BANG+|WHAM+|KABOOM+|THUD+|ド[オー]*ン|バン|ガーン|バーン|ズドン|쿵|쾅|砰|轰)[!.?！。…〜~\\s]*$")

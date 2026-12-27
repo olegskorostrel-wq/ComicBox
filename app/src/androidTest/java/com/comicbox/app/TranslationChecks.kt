@@ -12,6 +12,8 @@ import java.io.File
 /** Opt-in. Use only the synthetic fixtures described in the testing notes. */
 internal suspend fun translationChecks(context: Context, mode: String, result: Bundle) {
     if (mode == "complex") return complexChecks(context,result)
+    if (mode == "dialogue") return dialogueChecks(result)
+    if (mode == "vertical-zh") return verticalZhChecks(context,result)
     if (mode in setOf("auto","quality","mixed") || mode.startsWith("public-")) return languageChecks(context,mode,result)
     if (mode == "book") return bookChecks(context,result)
     if (mode == "render" || mode == "probe") return renderingChecks(context,mode,result)

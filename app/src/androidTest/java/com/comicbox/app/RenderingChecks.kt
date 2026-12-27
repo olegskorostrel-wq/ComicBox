@@ -26,6 +26,7 @@ internal suspend fun renderingChecks(context: Context, mode: String, result: Bun
             val regions = engine.recognize(page)
             result.putString("input_$key",regions.joinToString { it.code()+" "+it.source })
             check(regions.map { it.code() } == codes)
+            if (key == "color_zh") check(regions.first().source.filter(Char::isLetter) == "门开着")
             engine.prepare(regions)
             val translated = engine.translate(regions)
             val labels = translated.labels()
@@ -34,6 +35,8 @@ internal suspend fun renderingChecks(context: Context, mode: String, result: Bun
             val drawn = labels.joinToString { it.layout.text.toString() }
             check("двер" in drawn.lowercase() && "откр" in drawn.lowercase()) { drawn }
             check(labels.all { it.layout.text.any { c -> c in 'А'..'я' } })
+            if (key == "page2") check("подождите меня" in drawn.lowercase() && "жду меня" !in drawn.lowercase())
+            if (key == "color_ja") check("подождите!" in drawn.lowercase())
             drawLabels(Canvas(output),labels,page.width.toFloat(),page.height.toFloat())
             fun same(rect: Rect): Boolean {
                 fun crop(image: Bitmap) = Bitmap.createBitmap(image,rect.left,rect.top,rect.width(),rect.height())

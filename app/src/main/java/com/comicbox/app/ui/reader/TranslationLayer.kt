@@ -197,15 +197,32 @@ internal fun TranslationStatus(ui: TranslationUi, original: Int, panels: Boolean
     if (ui.language == null) return
     val page = ui.data.pages[original]
     val failed = page == null && ui.data.stage in listOf(Stage.ERROR,Stage.PACK_ERROR,Stage.OCR_ERROR,Stage.TRANSLATE_ERROR)
-    val overflow = remember(page) { page?.blocks?.count { (id,text) -> fit(Placement.read(id),text) == null } ?: 0 }
+    val outside = remember(page) { page?.outsideText().orEmpty() }
+    val overflow = outside.size
+    var collapsed by remember(original,ui.language) { mutableStateOf(false) }
     Column(modifier.padding(horizontal=12.dp), horizontalAlignment=Alignment.CenterHorizontally) {
         if (!page?.blocks.isNullOrEmpty()) Attribution()
-        if (page == null || page.blocks.isEmpty() || page.needsReview || overflow > 0) {
+        if (!panels && overflow > 0 && !collapsed) {
+            // A separate caption can be hidden without turning off translation.
+            // Never replace a gradient or a clipped margin with an opaque paint.
+            Column(Modifier.widthIn(max=480.dp).padding(top=4.dp)
+                .background(Color(0xF0202020),RoundedCornerShape(16.dp))
+                .padding(start=14.dp,end=8.dp,top=6.dp)) {
+                Text(outside.take(3).joinToString("\n"),color=Color.White,
+                    style=MaterialTheme.typography.bodyLarge,maxLines=3,
+                    overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier=Modifier.fillMaxWidth().clickable { ui.transcript=true })
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                    TextButton({ ui.transcript=true }) { Text(stringResource(R.string.translate_read_all,overflow)) }
+                    TextButton({ collapsed=true }) { Text(stringResource(R.string.translate_collapse)) }
+                }
+            }
+        } else if (page == null || page.blocks.isEmpty() || page.needsReview || overflow > 0) {
             Text(if (overflow > 0) stringResource(R.string.translate_overflow,overflow) else status(ui,page),
                 style=MaterialTheme.typography.labelLarge,
                 color = if (failed) MaterialTheme.colorScheme.primary else Color.White,
                 modifier=Modifier.background(Color(0xED202020),RoundedCornerShape(16.dp))
-                    .clickable { ui.transcript=true }
+                    .clickable { if (!panels && collapsed && overflow > 0) collapsed=false else ui.transcript=true }
                     .padding(horizontal=14.dp,vertical=if (panels) 9.dp else 7.dp))
         }
     }
@@ -214,6 +231,10 @@ internal fun TranslationStatus(ui: TranslationUi, original: Int, panels: Boolean
 internal data class Lettering(val box: Placement, val layout: StaticLayout, val fill: Paint)
 
 internal fun PageTranslation.labels() = blocks.mapNotNull { (id,text) -> fit(Placement.read(id),text) }
+
+internal fun PageTranslation.outsideText() = blocks.mapNotNull { (id,text) ->
+    text.takeIf { fit(Placement.read(id),text) == null }
+}
 
 private fun fit(box: Placement, text: String): Lettering? {
     if (box.color == 0) return null

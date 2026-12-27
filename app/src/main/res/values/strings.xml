@@ -187,6 +187,8 @@
     <string name="translate_empty">Не нашёл реплик для перевода</string>
     <string name="translate_review">Часть текста оставлена в оригинале</string>
     <string name="translate_overflow">Перевод вне рисунка · %1$d · Читать</string>
+    <string name="translate_read_all">Читать все · %1$d</string>
+    <string name="translate_collapse">Свернуть</string>
     <string name="translate_text_only">Только в тексте · рисунок сохранён</string>
     <string name="translate_language">Язык комикса</string>
     <string name="translate_auto">Определять автоматически</string>

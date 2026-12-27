@@ -46,7 +46,10 @@ internal class PageScan(private val page: Bitmap) {
                         currentCoroutineContext().ensureActive()
                         val extra = reader(code).locate(tile).filter {
                             val b = it.box
-                            b.left > 4 && b.top > 4 && b.right < tile.width-4 && b.bottom < tile.height-4
+                            // Only discard truncation at interior tile seams.
+                            (r.left == 0 || b.left > 4) && (r.top == 0 || b.top > 4) &&
+                                (r.right == page.width || b.right < tile.width-4) &&
+                                (r.bottom == page.height || b.bottom < tile.height-4)
                         }.map { it.copy(box=Rect(it.box).apply { offset(r.left,r.top) }) }
                         val all = evidence[code].orEmpty().toMutableList()
                         for (line in extra) {
@@ -79,9 +82,23 @@ internal class PageScan(private val page: Bitmap) {
             if (areas.size >= 80) break
         }
         if ("ja" in scripts || "zh" in scripts) {
-            for (box in SpeechAreas.columns(page)) {
-                if (areas.none { Rect.intersects(it.rect,box) } && areas.size < 80) {
-                    // Glyph spacing alone can suggest a crop, never a safe mask.
+            val columns = SpeechAreas.columns(page)
+            // Whole-page OCR may group several upright columns as one horizontal
+            // rectangle or divide them into rows. Keep independent stacks instead.
+            fun overlaps(a: Rect, b: Rect): Boolean {
+                val part = Rect(a)
+                return part.intersect(b) && part.width()*2 >= min(a.width(),b.width()) &&
+                    part.height()*2 >= min(a.height(),b.height())
+            }
+            val replaced = areas.filter { area ->
+                val hits = columns.filter { overlaps(area.rect,it) }
+                hits.size >= 2 || hits.any { col ->
+                    area.rect.height() < col.height()*.75 && col.contains(area.rect.centerX(),area.rect.centerY())
+                }
+            }
+            areas.removeAll(replaced.toSet())
+            for (box in columns) {
+                if (areas.none { overlaps(it.rect,box) } && areas.size < 80) {
                     areas.add(Area(box,android.graphics.Color.WHITE,false,true,box,false))
                 }
             }

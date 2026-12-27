@@ -77,13 +77,39 @@ internal class LocalTranslator(private val language: String) : Closeable {
             currentCoroutineContext().ensureActive()
             val input = SpeechAreas.crop(page,area)
             val vertical = area.vertical && (language == "ja" || language == "zh")
+            val strip = if (vertical && language == "zh") SpeechAreas.horizontalStrip(input) else null
             // Supersample narrow normalized columns to retain small kana and repeated glyphs.
             val crop = if (area.rect.height() < 76 && input.width <= 600) {
                 Bitmap.createScaledBitmap(input,input.width*2,input.height*2,true).also { input.recycle() }
             } else if ((vertical || language == "zh") && input.width <= 720 && input.height <= 1200) {
                 Bitmap.createScaledBitmap(input,input.width*3/2,input.height*3/2,true).also { input.recycle() }
             } else input
-            val primary = read(crop,vertical)
+            val direct = read(crop,vertical)
+            val primary = strip?.let { (row,count) ->
+                fun complete(text: String) = text.count(Char::isLetter) == count &&
+                    text.filter(Char::isLetter).all { c -> c in '\u3400'..'\u9fff' }
+                // Prefer agreement with the original column over a different
+                // single high-confidence reading of similar Han characters.
+                val value = read(row.copy(Bitmap.Config.ARGB_8888,false),false)
+                try {
+                    if (complete(value.first) && value.second) value else {
+                        val attempts = mutableListOf(value,direct)
+                        val scales = if (complete(direct.first)) listOf(15,20) else listOf(20,18)
+                        var confirmed: Pair<String,Boolean>? = null
+                        for (scale in scales) {
+                            val resized = Bitmap.createScaledBitmap(row,row.width*scale/10,row.height*scale/10,true)
+                            val attempt = read(resized,false)
+                            if (!complete(attempt.first)) continue
+                            if (attempts.any { sameLetters(it.first,attempt.first) }) {
+                                confirmed = attempt.first to true
+                                break
+                            }
+                            attempts.add(attempt)
+                        }
+                        confirmed ?: attempts.firstOrNull { it.second && complete(it.first) }
+                    }
+                } finally { row.recycle() }
+            } ?: direct
             val (candidate,confident) = if ((!primary.second || !matchesScript(primary.first)) &&
                 area.rect.width() <= 800 && area.rect.height() <= 1200) {
                 val r = area.rect
@@ -101,8 +127,11 @@ internal class LocalTranslator(private val language: String) : Closeable {
                 if (alternative.second && matchesScript(alternative.first)) alternative else primary
             } else primary
             val support = evidence.filter { area.rect.contains(it.box.centerX(),it.box.centerY()) }
-                .sortedBy { it.box.top }
-            val full = support.joinToString(" ") { it.text }
+                .let { lines ->
+                    if (vertical) lines.sortedWith(compareByDescending<LineEvidence> { it.box.centerX() }
+                        .thenBy { it.box.top }) else lines.sortedBy { it.box.top }
+                }
+            val full = support.joinToString(if (vertical) "" else " ") { it.text }
             val agreement = sameLetters(candidate,full)
             // Cropping can confuse similar glyphs. In transcript-only regions prefer well-read
             // original lines to a low-resolution rescan, without painting over the original.
@@ -112,8 +141,16 @@ internal class LocalTranslator(private val language: String) : Closeable {
                 support.any { it.text.count(Char::isLetter) >= 5 && it.confidence >= .80f } &&
                 ((rawLetters.length == rescanned.length && rawLetters.indices.count { rawLetters[it] != rescanned[it] } <= 1) ||
                     (rawLetters.length == rescanned.length+1 && rawLetters.endsWith(rescanned))) && matchesScript(full)
-            val text = if (preferFull) full else candidate
-            val verified = preferFull || confident || agreement || (matchesScript(text) && area.rect.width() <= 688 && area.rect.height() <= 1168 &&
+            // A scaled crop can confidently confuse two similar Han characters.
+            // Only arbitrate a one-character disagreement on a short, single line.
+            val confirmedFull = language == "zh" && !vertical && support.size == 1 &&
+                support.first().confidence >= .55f && rawLetters.length in 2..12 &&
+                rawLetters.length == rescanned.length && rawLetters.all { it in '\u3400'..'\u9fff' } &&
+                rawLetters.indices.count { rawLetters[it] != rescanned[it] } == 1 &&
+                area.rect.width() <= 720 && area.rect.height() < 76 &&
+                read(SpeechAreas.crop(page,area),false).first.filter(Char::isLetterOrDigit) == rawLetters
+            val text = if (preferFull || confirmedFull) full else candidate
+            val verified = preferFull || confirmedFull || confident || agreement || (matchesScript(text) && area.rect.width() <= 688 && area.rect.height() <= 1168 &&
                 verify(page,area,vertical,text))
             val kind = if (!verified || !matchesScript(text))
                 RegionKind.UNKNOWN else SpeechAreas.classify(area,text)
@@ -148,7 +185,8 @@ internal class LocalTranslator(private val language: String) : Closeable {
         val task = ocr.value.process(InputImage.fromBitmap(crop,0))
         task.addOnCompleteListener { crop.recycle() }
         val lines = task.resultAsync().textBlocks.flatMap { it.lines }
-        val sorted = if (vertical) lines.sortedByDescending { it.boundingBox?.centerX() }
+        val sorted = if (vertical) lines.sortedWith(compareByDescending<com.google.mlkit.vision.text.Text.Line> { it.boundingBox?.centerX() }
+            .thenBy { it.boundingBox?.top })
             else lines.sortedBy { it.boundingBox?.centerY() }
         val text = sorted.joinToString(if (vertical) "" else " ") { it.text.trim() }.trim()
         return text to lines.all { it.confidence >= .55f }
@@ -156,6 +194,10 @@ internal class LocalTranslator(private val language: String) : Closeable {
 
     private suspend fun verify(page: Bitmap, area: Area, vertical: Boolean, text: String): Boolean {
         val input = SpeechAreas.crop(page,area)
+        if (vertical && language == "zh" && sameLetters(text,read(input.copy(Bitmap.Config.ARGB_8888,false),true).first)) {
+            input.recycle()
+            return true
+        }
         val scaled = Bitmap.createScaledBitmap(input,maxOf(32,input.width*9/10),maxOf(32,input.height*9/10),true)
         input.recycle()
         val second = read(scaled,vertical).first
@@ -188,7 +230,10 @@ internal class LocalTranslator(private val language: String) : Closeable {
             currentCoroutineContext().ensureActive()
             val responses = group.map { translator.translate(it.value.source) }
             for ((i,entry) in group.withIndex()) {
-                val translated = responses[i].resultAsync().trim()
+                val initial = responses[i].resultAsync().trim()
+                val translated = refineDialogue(language,entry.value.source,initial) {
+                    translator.translate(it).resultAsync().trim()
+                }
                 if (translated.none { it in 'А'..'я' || it == 'Ё' || it == 'ё' }) {
                     classified[entry.index] = entry.value.copy(kind = RegionKind.UNKNOWN)
                 } else replies.add(entry.value.id to translated)
