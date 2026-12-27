@@ -13,6 +13,7 @@ import java.io.File
 internal suspend fun translationChecks(context: Context, mode: String, result: Bundle) {
     if (mode in setOf("auto","quality","mixed") || mode.startsWith("public-")) return languageChecks(context,mode,result)
     if (mode == "book") return bookChecks(context,result)
+    if (mode == "render" || mode == "probe") return renderingChecks(context,mode,result)
     val fixture = File(context.getExternalFilesDir(null), "synthetic-multilingual.cbz")
     val pages = BookPages.open(fixture,false)
     try {
@@ -90,7 +91,8 @@ private suspend fun bookChecks(context: Context, result: Bundle) = coroutineScop
                 current.value = p
                 val id = book.pageMap[p]
                 val state = withTimeout(45000) {
-                    worker.results.first { (it.original == id && id in it.pages) || it.stage in setOf(Stage.ERROR,Stage.PACK_ERROR) }
+                    worker.results.first { (it.original == id && id in it.pages) ||
+                        it.stage in setOf(Stage.ERROR,Stage.PACK_ERROR,Stage.OCR_ERROR,Stage.TRANSLATE_ERROR) }
                 }
                 val page = checkNotNull(state.pages[id]) { "Missing page $id: ${state.stage}" }
                 check(page.blocks.size == 2)

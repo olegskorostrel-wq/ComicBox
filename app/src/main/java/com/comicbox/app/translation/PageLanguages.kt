@@ -55,19 +55,36 @@ internal class PageLanguages(private val mode: String) : Closeable {
     suspend fun recognize(page: Bitmap): List<TextRegion> {
         val primary = SpeechAreas.find(page)
         val evidence = mutableMapOf<String,List<LocalTranslator.LineEvidence>>()
-        val areas = if (primary.isEmpty()) {
-            val scripts = if (mode == AUTO) listOf("en","ja") else listOf(mode)
-            val boxes = scripts.flatMap { code ->
-                readers.getOrPut(code) { LocalTranslator(code) }.locate(page).also { evidence[code] = it }.map { it.box }
+        val areas = primary.toMutableList()
+        if (primary.size < 2) {
+            // A single detected frame can be a decoration. Look for uncovered lines too.
+            val scripts = if (mode == AUTO) listOf(preferred,"ja","en","zh","ko").distinct() else listOf(mode)
+            for (code in scripts) {
+                val lines = readers.getOrPut(code) { LocalTranslator(code) }.locate(page)
+                evidence[code] = lines
+                val extra = SpeechAreas.fromLines(page,evidence.values.flatten().map { it.box })
+                for (area in extra) {
+                    if (areas.none { android.graphics.Rect.intersects(it.rect,area.rect) ||
+                            android.graphics.Rect.intersects(it.lettering,area.lettering) }) areas.add(area)
+                }
+                if (areas.size >= 2 && ("en" in evidence && "ja" in evidence)) break
             }
-            SpeechAreas.fromLines(page,boxes)
-        } else primary
+            areas.sortBy { it.rect.top }
+        }
         suspend fun read(code: String, indices: List<Int>) =
             readers.getOrPut(code) { LocalTranslator(code) }.recognize(page,indices.map { areas[it] },evidence[code].orEmpty())
-        if (mode != AUTO) return read(mode,areas.indices.toList())
+        if (mode != AUTO) {
+            val manual = read(mode,areas.indices.toList())
+            if (manual.any { it.kind == RegionKind.DIALOGUE || it.kind == RegionKind.CAPTION } ||
+                manual.isNotEmpty() && manual.all { it.kind == RegionKind.SFX }) return manual
+            // A saved language may belong to a different chapter. Keep the preference,
+            // but try other scripts on this page before caching an empty result.
+            return PageLanguages(AUTO).use { it.recognize(page) }
+        }
         val chosen = arrayOfNulls<TextRegion>(areas.size)
         val latinCandidates = mutableMapOf<Int,TextRegion>()
         val hanCandidates = mutableMapOf<Int,TextRegion>()
+        val brief = mutableMapOf<Int,MutableMap<String,TextRegion>>()
         fun choose(i: Int,r: TextRegion,code: String) {
             chosen[i] = r.copy(id = r.id+"|"+code)
         }
@@ -80,6 +97,8 @@ internal class PageLanguages(private val mode: String) : Closeable {
                 val i = indices[j]
                 if (r.kind == RegionKind.SFX) { chosen[i] = r; continue }
                 if (r.kind == RegionKind.UNKNOWN) continue
+                if (code in listOf("ja","zh") && r.source.count(Char::isLetter) in 2..5)
+                    brief.getOrPut(i) { mutableMapOf() }[code] = r
                 when {
                     code == "en" -> {
                         latinCandidates[i] = r
@@ -96,6 +115,14 @@ internal class PageLanguages(private val mode: String) : Closeable {
             val match = identifier.value.identifyPossibleLanguages(r.source).resultAsync().maxByOrNull { it.confidence }
             if (match != null && match.languageTag.startsWith("zh") && match.confidence >= .55f &&
                 (!japanese || r.source.count(Char::isLetter) >= 6)) choose(i,r,"zh")
+        }
+        // Two Han characters alone do not identify a language. Require a second,
+        // unambiguous region on this page and matching OCR for the same script.
+        val contextCode = chosen.mapNotNull { it?.code() }.filter { it in listOf("ja","zh") }.distinct().singleOrNull()
+        if (contextCode != null) for ((i,options) in brief) if (chosen[i] == null) {
+            val r = options[contextCode] ?: continue
+            if (r.source.filter(Char::isLetter).all { it in '\u3400'..'\u9fff' ||
+                    (contextCode == "ja" && it in '\u3040'..'\u30ff') }) choose(i,r,contextCode)
         }
         val latinBlocks = latinCandidates.filterKeys { chosen[it] == null || chosen[it]?.code() !in listOf("ja","zh","hi","ko") }
         val context = latinBlocks.keys.mapNotNull { chosen[it]?.code() }.distinct()
@@ -115,7 +142,7 @@ internal class PageLanguages(private val mode: String) : Closeable {
 
     private fun groups(regions: List<TextRegion>) = regions.filter {
         it.kind == RegionKind.CAPTION || it.kind == RegionKind.DIALOGUE
-    }.groupBy { if (mode == AUTO) it.code() else mode }
+    }.groupBy { it.code().ifEmpty { mode } }
 
     suspend fun prepare(regions: List<TextRegion>) {
         for (code in groups(regions).keys) model(code).prepare()

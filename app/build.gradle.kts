@@ -12,8 +12,8 @@ android {
         applicationId = "com.comicbox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.1.11"
+        versionCode = 13
+        versionName = "0.1.12"
         // Optional smaller test APK for arm64 phones. Default builds still support emulators.
         if (providers.gradleProperty("comicBoxArm64").orNull == "true") {
             ndk { abiFilters += "arm64-v8a" }

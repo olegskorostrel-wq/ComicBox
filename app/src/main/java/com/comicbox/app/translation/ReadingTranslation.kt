@@ -11,16 +11,20 @@ import java.io.RandomAccessFile
 import java.security.MessageDigest
 import kotlin.math.ceil
 
-internal enum class Stage { READING, PACK, TRANSLATING, ERROR, PACK_ERROR }
+internal enum class Stage { READING, PACK, TRANSLATING, ERROR, PACK_ERROR, OCR_ERROR, TRANSLATE_ERROR }
 internal data class ReaderTranslations(
     val pages: Map<Int,PageTranslation> = emptyMap(),
     val stage: Stage = Stage.READING,
     val original: Int = -1,
-    val source: Map<String,String> = emptyMap()
+    val source: Map<String,String> = emptyMap(),
+    val languageCodes: List<String> = emptyList(),
+    val engineCode: Int? = null,
+    val cached: Boolean = false
 )
 
 /** Owned by one open reader and a single language. No bitmap is retained in state. */
-internal class ReadingTranslation(private val session: BookSession, private val language: String) {
+internal class ReadingTranslation(private val session: BookSession, private val language: String,
+    private val refreshPage: Int? = null, private val packTimeoutMs: () -> Long = { 120000L }) {
     private val book = session.comic
     private val parts = session.pages.parts
     private val fingerprints = mutableMapOf<Int,String>()
@@ -30,7 +34,7 @@ internal class ReadingTranslation(private val session: BookSession, private val 
             val original = book.pageMap[index]
             val part = parts[parts.chapterIndex(original)]
             val signature = fingerprints.getOrPut(part.start) { fingerprint(part.file) }
-            val version = if (language == AUTO) "areas6-auto2" else "areas5-ml1-$language"
+            val version = "areas7-$language"
             return TranslationPageKey(book.id, original, signature, "ru", version, "mlkit1", "fit1")
         }
     }
@@ -65,6 +69,7 @@ internal class ReadingTranslation(private val session: BookSession, private val 
             check(root.isDirectory || root.mkdir())
             val cache = DiskTranslationCache(root.toPath())
             val queue = ReadAheadQueue(cache)
+            var refresh = refreshPage
             var engine: PageLanguages? = null
             try {
                 positions.distinctUntilChanged().collectLatest { position ->
@@ -72,13 +77,21 @@ internal class ReadingTranslation(private val session: BookSession, private val 
                     val nearby = keys.subList(maxOf(0,position-1),minOf(keys.size,position+9))
                     val ready = mutableMapOf<Int,PageTranslation>()
                     for (key in nearby) {
-                        val value = state.value.pages[key.page] ?: cache.get(key)
+                        val value = state.value.pages[key.page] ?: cache.get(key) ?: recoverPrevious(cache,key)
                         if (value != null) ready[key.page] = value
                     }
                     val current = keys[position]
-                    var source = cache.get(rawKey(current))?.blocks.orEmpty()
-                    fun emitPage(stage: Stage = Stage.READING) {
-                        state.value = ReaderTranslations(ready.toMap(),stage,current.page,source)
+                    val retry = current.page == refresh
+                    if (retry) {
+                        ready.remove(current.page)
+                        queue.retry(current)
+                    }
+                    var source = if (retry) emptyMap() else cache.get(rawKey(current))?.blocks.orEmpty()
+                    var languages = ready[current.page]?.languages().orEmpty()
+                    val cached = current.page in ready
+                    fun emitPage(stage: Stage = Stage.READING, error: Exception? = null) {
+                        state.value = ReaderTranslations(ready.toMap(),stage,current.page,source,languages,
+                            (error as? com.google.mlkit.common.MlKitException)?.errorCode,cached)
                     }
                     emitPage()
                     try {
@@ -91,23 +104,27 @@ internal class ReadingTranslation(private val session: BookSession, private val 
                                     val processor = engine ?: PageLanguages(language).also { engine = it }
                                     val start = SystemClock.elapsedRealtime()
                                     val target = book.pageMap[position] == key.page
-                                    val regions = recognize(cache,key,processor)
-                                    if (target) source = regions.associate { it.id to it.source }
+                                    val regions = recognize(cache,key,processor, target && retry)
+                                    if (target) {
+                                        source = regions.associate { it.id to it.source }
+                                        languages = regions.map { it.code() }.filter { it in sourceLanguages }.distinct()
+                                    }
                                     // Never trigger an unrelated language download merely by looking ahead.
-                                    if (!target && language == AUTO && regions.any {
+                                    if (!target && regions.any {
                                         it.code() in sourceLanguages && it.code() !in ready[current.page]?.languages().orEmpty()
                                     }) return@collectLatest
                                     val hasText = regions.any { it.kind == RegionKind.DIALOGUE || it.kind == RegionKind.CAPTION }
                                     val before = SystemClock.elapsedRealtime()
                                     if (hasText) {
                                         if (target) emitPage(Stage.PACK)
-                                        withTimeoutOrNull(120000) { processor.prepare(regions); true } ?: error("Model unavailable")
+                                        withTimeoutOrNull(packTimeoutMs()) { processor.prepare(regions); true } ?: error("Model unavailable")
                                         if (target) emitPage(Stage.TRANSLATING)
                                     }
                                     val after = SystemClock.elapsedRealtime()
                                     val translated = processor.translate(regions)
                                     currentCoroutineContext().ensureActive()
                                     queue.publish(batch,key,translated)
+                                    if (target) refresh = null
                                     ready[key.page] = translated
                                     emitPage()
                                     timings.addLast(SystemClock.elapsedRealtime()-start-(after-before))
@@ -116,9 +133,12 @@ internal class ReadingTranslation(private val session: BookSession, private val 
                             } finally { queue.fail(batch) }
                         }
                     } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) {
-                        val error = if (state.value.stage == Stage.PACK) Stage.PACK_ERROR else Stage.ERROR
-                        emitPage(error)
+                    catch (error: Exception) {
+                        if (current.page !in ready) emitPage(when (state.value.stage) {
+                            Stage.PACK -> Stage.PACK_ERROR
+                            Stage.TRANSLATING -> Stage.TRANSLATE_ERROR
+                            else -> Stage.OCR_ERROR
+                        },error)
                     }
                 }
             } finally { engine?.close() }
@@ -129,10 +149,19 @@ internal class ReadingTranslation(private val session: BookSession, private val 
     private fun rawKey(key: TranslationPageKey) =
         key.copy(target="source",translationVersion="raw",layoutVersion="coordinates1")
 
+    private fun recoverPrevious(cache: DiskTranslationCache, key: TranslationPageKey): PageTranslation? {
+        val legacy = key.copy(recognitionVersion=if (language == AUTO) "areas6-auto2" else "areas5-ml1-$language")
+        val old = cache.get(legacy) ?: return null
+        if (old.blocks.isEmpty() || old.needsReview) return null
+        cache.get(rawKey(legacy))?.let { cache.put(rawKey(key),it) }
+        cache.put(key,old)
+        return old
+    }
+
     private suspend fun recognize(cache: DiskTranslationCache, key: TranslationPageKey,
-        processor: PageLanguages): List<TextRegion> {
+        processor: PageLanguages, refresh: Boolean): List<TextRegion> {
         val rawKey = rawKey(key)
-        cache.get(rawKey)?.let { raw ->
+        if (!refresh) cache.get(rawKey)?.let { raw ->
             return raw.blocks.map { (id,text) -> TextRegion(id,Placement.read(id).kind,text) } +
                 raw.unresolvedRegionIds.map { TextRegion(it,RegionKind.UNKNOWN,"") }
         }

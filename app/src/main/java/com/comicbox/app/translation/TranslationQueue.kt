@@ -125,6 +125,8 @@ class TranslationBatch internal constructor(keys:List<TranslationPageKey>) {
     internal val written = mutableSetOf<TranslationPageKey>()
 }
 class ReadAheadQueue(private val cache:DiskTranslationCache) {
+    private var retryKey:TranslationPageKey?=null
+    @Synchronized fun retry(key:TranslationPageKey) { retryKey=key }
     private var order=emptyList<TranslationPageKey>()
     private var tail=false
     private var active:TranslationBatch?=null
@@ -136,11 +138,12 @@ class ReadAheadQueue(private val cache:DiskTranslationCache) {
         val ahead=maxOf(minimumAhead,ceil(latencyP95 / secondsPerPage).coerceAtMost(7.0).toInt()+1)
         val end=minOf(pages.size,position+1+ahead)
         tail=end==pages.size
+        if (retryKey != pages[position]) retryKey=null
         // Previous page at lower priority; queued work outside horizon disappears on every move.
         order=(pages.subList(position,end)+pages.subList(maxOf(0,position-1),position)).distinct()
     }
     @Synchronized fun pending():List<TranslationPageKey> =
-        order.filter { it !in (active?.keys ?: emptyList()) && cache.get(it)==null }
+        order.filter { it !in (active?.keys ?: emptyList()) && (it==retryKey || cache.get(it)==null) }
     @Synchronized fun take(targetBatchSize:Int, allowPartial:Boolean=false):TranslationBatch? {
         require(targetBatchSize in 1..8)
         if(active!=null)return null
@@ -158,6 +161,7 @@ class ReadAheadQueue(private val cache:DiskTranslationCache) {
     @Synchronized fun publish(batch:TranslationBatch, key:TranslationPageKey, result:PageTranslation) {
         require(active === batch && key in batch.keys && key !in batch.written)
         cache.put(key,result)
+        if (key==retryKey) retryKey=null
         batch.written.add(key)
         if (batch.written.size == batch.keys.size) active=null
     }

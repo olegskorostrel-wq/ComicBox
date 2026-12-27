@@ -84,7 +84,8 @@ internal class LocalTranslator(private val language: String) : Closeable {
                 Bitmap.createScaledBitmap(input,input.width*3/2,input.height*3/2,true).also { input.recycle() }
             } else input
             val primary = read(crop,vertical)
-            val (candidate,confident) = if (!primary.second && area.rect.height() < 100) {
+            val (candidate,confident) = if ((!primary.second || !matchesScript(primary.first)) &&
+                area.rect.width() <= 800 && area.rect.height() <= 1200) {
                 val r = area.rect
                 val original = Bitmap.createBitmap(page,r.left,r.top,r.width(),r.height())
                 val alternative = read(original,vertical)

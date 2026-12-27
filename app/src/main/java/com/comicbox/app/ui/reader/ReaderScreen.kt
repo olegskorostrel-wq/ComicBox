@@ -189,7 +189,7 @@ private fun ReaderContent(session: BookSession, modifier: Modifier, onProgress: 
                     TranslationStatus(translation,session.comic.pageMap[pager.currentPage],true,Modifier.weight(1f))
                     TextButton(onClick = { translation.transcript = true }) {
                         val langs = translation.data.pages[session.comic.pageMap[pager.currentPage]]?.languages().orEmpty()
-                        val label = if (translation.language == AUTO) when (langs.size) {
+                        val label = if (translation.language == AUTO || langs.isNotEmpty()) when (langs.size) {
                             0 -> "Авто"
                             1 -> langs.first().uppercase()
                             else -> "Авто +"
