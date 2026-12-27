@@ -136,8 +136,8 @@ internal object SpeechAreas {
         return result.sortedBy { it.rect.top }
     }
 
-    // Thin tails and hand-drawn frames can break contour detection. Recover only blocks
-    // with a mostly uniform margin. Never cover a drawing on OCR evidence alone.
+    // Thin tails and hand-drawn frames can break contour detection. Retain the text
+    // for the transcript even if the margin is unsuitable for a mask.
     fun fromLines(page: Bitmap, boxes: List<Rect>): List<Area> {
         val bounds = Rect(0,0,page.width,page.height)
         val candidates = mutableListOf<Rect>()
@@ -146,7 +146,8 @@ internal object SpeechAreas {
             if (!bounds.contains(r) || r.width() < 12 || r.height() < 9) continue
             val adjacent = candidates.lastOrNull { a ->
                 val overlap = min(a.right,r.right)-max(a.left,r.left)
-                overlap > min(a.width(),r.width())*.55 && r.top-a.bottom < min(a.height(),r.height())*.85
+                overlap > min(a.width(),r.width())*.55 && r.top-a.bottom < min(a.height(),r.height())*.85 &&
+                    (a.bottom > r.top || max(a.height(),r.height()) < max(a.width(),r.width()))
             }
             if (adjacent == null) candidates.add(r) else adjacent.union(r)
         }
@@ -162,21 +163,95 @@ internal object SpeechAreas {
             val samples = pixels.filterIndexed { i,_ -> i%5 == 0 }
             fun median(channel: (Int) -> Int) = samples.map(channel).sorted()[samples.size/2]
             val background = Color.rgb(median(Color::red),median(Color::green),median(Color::blue))
-            if (diff(background,Color.WHITE) > 110 && diff(background,Color.BLACK) > 85) continue
+            val neutral = diff(background,Color.WHITE) <= 110 || diff(background,Color.BLACK) <= 85
             var dark = 0
             var border = 0
             var flat = 0
+            var cleanEdge = 0
             for (i in pixels.indices) {
+                if ((i%w == 0 || i%w == w-1 || i/w == 0 || i/w == h-1) && diff(background,pixels[i]) < 9) cleanEdge++
                 if (diff(background,pixels[i]) < 22) flat++
                 if (diff(background,pixels[i]) < 65) continue
                 dark++
                 if (i%w == 0 || i%w == w-1 || i/w == 0 || i/w == h-1) border++
             }
-            if (flat < w*h*.38 || dark !in (w*h/30)..(w*h/2)) continue
-            // The transcript can still show a line touching a contour, with no paint on the artwork.
-            result.add(Area(r,background,false,h > w*1.45,r,flat >= w*h*.58 && border <= (w+h)/40))
+            // Text may be readable on gradients or halftones without being safe to erase.
+            val mask = neutral && dark in (w*h/30)..(w*h/2) && flat >= w*h*.58 && border <= (w+h)/40 &&
+                cleanEdge >= (2*w+2*h-4)*.96
+            result.add(Area(r,background,false,h > w*1.45,r,mask))
         }
         return result
+    }
+
+    // Narrow vertical text sometimes disappears from ML Kit's whole-page blocks.
+    // Find stacks of spaced, similarly sized ink bands in a small luminance image.
+    suspend fun columns(page: Bitmap): List<Rect> {
+        val scale = min(1.0,1000.0/max(page.width,page.height))
+        val w = (page.width*scale).roundToInt().coerceAtLeast(1)
+        val h = (page.height*scale).roundToInt().coerceAtLeast(1)
+        val small = Bitmap.createScaledBitmap(page,w,h,true)
+        val pixels = IntArray(w*h)
+        small.getPixels(pixels,0,w,0,0,w,h)
+        if (small !== page) small.recycle()
+        val bands = mutableListOf<Rect>()
+        var previous = emptyList<Rect>()
+        for (y in 0 until h) {
+            if (y%64 == 0) currentCoroutineContext().ensureActive()
+            val row = mutableListOf<Rect>()
+            var start = -1
+            var end = -1
+            for (x in 0..w) {
+                if (x != w && Color.green(pixels[y*w+x]) < 105) {
+                    if (start < 0) start = x
+                    end = x
+                } else if (start >= 0 && (x-end >= 5 || x == w)) {
+                    if (end-start in 1..58) {
+                        val existing = previous.firstOrNull { it.left <= end+2 && it.right >= start-2 }
+                        val band = existing ?: Rect(start,y,end+1,y+1).also { bands.add(it) }
+                        band.union(start,y,end+1,y+1)
+                        row.add(band)
+                    }
+                    start = -1
+                }
+            }
+            previous = row
+            if (bands.size > 8000) return emptyList()
+        }
+        val glyphs = bands.filter { it.width() in 8..54 && it.height() in 6..60 && it.width().toDouble() in it.height()*.5..it.height()*2.2 }
+        val stacks = mutableListOf<MutableList<Rect>>()
+        for (glyph in glyphs) {
+            val stack = stacks.lastOrNull { group ->
+                val last = group.last()
+                abs(last.centerX()-glyph.centerX()) < last.width()*.4 &&
+                    glyph.top-last.bottom in 0..last.height() &&
+                    glyph.width().toDouble() in last.width()*.55..last.width()*1.8
+            }
+            if (stack == null) stacks.add(mutableListOf(glyph)) else stack.add(glyph)
+        }
+        return stacks.filter { it.size >= 3 }.sortedByDescending { it.size }.take(8).mapNotNull { stack ->
+            val box = Rect(stack.first())
+            stack.forEach { box.union(it) }
+            val padding = max(3,box.width()/4)
+            box.inset(-padding,-padding)
+            if (box.height() < box.width()*2 || !Rect(0,0,w,h).contains(box)) null
+            else {
+                // Kana may have detached strokes, unlike a contiguous Han glyph.
+                // Extend across those strokes until a blank gap or a panel edge.
+                fun edge(start: Int, step: Int): Int {
+                    var end = start
+                    var y = start
+                    while (y in 0 until h && abs(y-end) < box.width()*.75 && abs(y-start) < box.width()*5) {
+                        val ink = (box.left until box.right).count { Color.green(pixels[y*w+it]) < 105 }
+                        if (ink > box.width()*.86) break
+                        if (ink >= 2) end = y
+                        y += step
+                    }
+                    return if (end == start) end else (end+step*padding).coerceIn(0,h)
+                }
+                Rect(box.left*page.width/w,edge(box.top,-1)*page.height/h,
+                    box.right*page.width/w,edge(box.bottom,1)*page.height/h)
+            }
+        }
     }
 
     private fun diff(a: Int,b: Int) = maxOf(abs(Color.red(a)-Color.red(b)),
@@ -214,7 +289,7 @@ internal object SpeechAreas {
         }
     }
 
-    private val sound = Regex("(?i)^(?:B+O+M+|B+A+M+|CR+A+SH+|POW+|BANG+|WHAM+|KABOOM+|THUD+|ド[オー]*ン|バン|ガーン|バーン|ズドン|쿵|쾅|砰|轰)[!.?！。…〜~\\s]*$")
+    val sound = Regex("(?i)^(?:B+O+M+|B+A+M+|CR+A+SH+|POW+|BANG+|WHAM+|KABOOM+|THUD+|ド[オー]*ン|バン|ガーン|バーン|ズドン|쿵|쾅|砰|轰)[!.?！。…〜~\\s]*$")
     fun classify(area: Area, text: String): RegionKind = when {
         sound.matches(text.trim()) -> RegionKind.SFX
         text.count { it.isLetter() } < 2 || text.length > 1500 -> RegionKind.UNKNOWN

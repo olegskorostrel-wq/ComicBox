@@ -152,6 +152,9 @@ internal fun TranslationMenu(ui: TranslationUi, position: Int) {
                         }
                         items(current?.blocks?.entries?.toList().orEmpty()) { entry ->
                             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                if (remember(entry) { fit(Placement.read(entry.key),entry.value) == null })
+                                    Text(stringResource(R.string.translate_text_only),style=MaterialTheme.typography.labelMedium,
+                                        color=MaterialTheme.colorScheme.primary)
                                 Text(entry.value,style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.onSurface)
                                 if (ui.data.original == ui.session.comic.pageMap[position]) {
                                     ui.data.source[entry.key]?.let { raw ->
@@ -194,11 +197,11 @@ internal fun TranslationStatus(ui: TranslationUi, original: Int, panels: Boolean
     if (ui.language == null) return
     val page = ui.data.pages[original]
     val failed = page == null && ui.data.stage in listOf(Stage.ERROR,Stage.PACK_ERROR,Stage.OCR_ERROR,Stage.TRANSLATE_ERROR)
-    val overflow = remember(page) { page?.blocks?.any { (id,text) -> fit(Placement.read(id),text) == null } == true }
+    val overflow = remember(page) { page?.blocks?.count { (id,text) -> fit(Placement.read(id),text) == null } ?: 0 }
     Column(modifier.padding(horizontal=12.dp), horizontalAlignment=Alignment.CenterHorizontally) {
         if (!page?.blocks.isNullOrEmpty()) Attribution()
-        if (page == null || page.blocks.isEmpty() || page.needsReview || overflow) {
-            Text(if (overflow) stringResource(R.string.translate_overflow) else status(ui,page),
+        if (page == null || page.blocks.isEmpty() || page.needsReview || overflow > 0) {
+            Text(if (overflow > 0) stringResource(R.string.translate_overflow,overflow) else status(ui,page),
                 style=MaterialTheme.typography.labelLarge,
                 color = if (failed) MaterialTheme.colorScheme.primary else Color.White,
                 modifier=Modifier.background(Color(0xED202020),RoundedCornerShape(16.dp))

@@ -34,8 +34,8 @@ internal class ReadingTranslation(private val session: BookSession, private val 
             val original = book.pageMap[index]
             val part = parts[parts.chapterIndex(original)]
             val signature = fingerprints.getOrPut(part.start) { fingerprint(part.file) }
-            val version = "areas7-$language"
-            return TranslationPageKey(book.id, original, signature, "ru", version, "mlkit1", "fit1")
+            val version = "scan8-$language"
+            return TranslationPageKey(book.id, original, signature, "ru", version, "mlkit1", "fit2")
         }
     }
 
@@ -77,7 +77,7 @@ internal class ReadingTranslation(private val session: BookSession, private val 
                     val nearby = keys.subList(maxOf(0,position-1),minOf(keys.size,position+9))
                     val ready = mutableMapOf<Int,PageTranslation>()
                     for (key in nearby) {
-                        val value = state.value.pages[key.page] ?: cache.get(key) ?: recoverPrevious(cache,key)
+                        val value = state.value.pages[key.page] ?: cache.get(key)
                         if (value != null) ready[key.page] = value
                     }
                     val current = keys[position]
@@ -149,15 +149,6 @@ internal class ReadingTranslation(private val session: BookSession, private val 
     private fun rawKey(key: TranslationPageKey) =
         key.copy(target="source",translationVersion="raw",layoutVersion="coordinates1")
 
-    private fun recoverPrevious(cache: DiskTranslationCache, key: TranslationPageKey): PageTranslation? {
-        val legacy = key.copy(recognitionVersion=if (language == AUTO) "areas6-auto2" else "areas5-ml1-$language")
-        val old = cache.get(legacy) ?: return null
-        if (old.blocks.isEmpty() || old.needsReview) return null
-        cache.get(rawKey(legacy))?.let { cache.put(rawKey(key),it) }
-        cache.put(key,old)
-        return old
-    }
-
     private suspend fun recognize(cache: DiskTranslationCache, key: TranslationPageKey,
         processor: PageLanguages, refresh: Boolean): List<TextRegion> {
         val rawKey = rawKey(key)
@@ -168,7 +159,7 @@ internal class ReadingTranslation(private val session: BookSession, private val 
         // Open only the required part, independently of the visible pager's mutex and image caches.
         val part = parts[parts.chapterIndex(key.page)]
         val source = BookPages.open(part.file,part.pdf)
-        val bitmap = try { source.image(key.page-part.start,1800) } finally { source.close() }
+        val bitmap = try { source.image(key.page-part.start,OCR_SIDE) } finally { source.close() }
         val regions = try { processor.recognize(bitmap) } finally { bitmap.recycle() }
         currentCoroutineContext().ensureActive()
         val known = regions.filter { it.kind != RegionKind.UNKNOWN }.associate { it.id to it.source }

@@ -53,24 +53,10 @@ internal class PageLanguages(private val mode: String) : Closeable {
     }
 
     suspend fun recognize(page: Bitmap): List<TextRegion> {
-        val primary = SpeechAreas.find(page)
-        val evidence = mutableMapOf<String,List<LocalTranslator.LineEvidence>>()
-        val areas = primary.toMutableList()
-        if (primary.size < 2) {
-            // A single detected frame can be a decoration. Look for uncovered lines too.
-            val scripts = if (mode == AUTO) listOf(preferred,"ja","en","zh","ko").distinct() else listOf(mode)
-            for (code in scripts) {
-                val lines = readers.getOrPut(code) { LocalTranslator(code) }.locate(page)
-                evidence[code] = lines
-                val extra = SpeechAreas.fromLines(page,evidence.values.flatten().map { it.box })
-                for (area in extra) {
-                    if (areas.none { android.graphics.Rect.intersects(it.rect,area.rect) ||
-                            android.graphics.Rect.intersects(it.lettering,area.lettering) }) areas.add(area)
-                }
-                if (areas.size >= 2 && ("en" in evidence && "ja" in evidence)) break
-            }
-            areas.sortBy { it.rect.top }
-        }
+        val scan = PageScan(page)
+        val scripts = if (mode == AUTO) listOf(preferred,"ja","en","zh","ko").distinct() else listOf(mode)
+        val areas = scan.locate(scripts) { code -> readers.getOrPut(code) { LocalTranslator(code) } }
+        val evidence = scan.evidence
         suspend fun read(code: String, indices: List<Int>) =
             readers.getOrPut(code) { LocalTranslator(code) }.recognize(page,indices.map { areas[it] },evidence[code].orEmpty())
         if (mode != AUTO) {

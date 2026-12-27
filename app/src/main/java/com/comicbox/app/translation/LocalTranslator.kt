@@ -87,7 +87,16 @@ internal class LocalTranslator(private val language: String) : Closeable {
             val (candidate,confident) = if ((!primary.second || !matchesScript(primary.first)) &&
                 area.rect.width() <= 800 && area.rect.height() <= 1200) {
                 val r = area.rect
-                val original = Bitmap.createBitmap(page,r.left,r.top,r.width(),r.height())
+                // ML Kit requires both dimensions >= 32. A single tiny candidate
+                // must never abort the remaining dialogue on the page.
+                val original = if (minOf(r.width(),r.height()) >= 32) {
+                    Bitmap.createBitmap(page,r.left,r.top,r.width(),r.height())
+                } else Bitmap.createBitmap(r.width()+32,r.height()+32,Bitmap.Config.ARGB_8888).also {
+                    android.graphics.Canvas(it).apply {
+                        drawColor(area.color)
+                        drawBitmap(page,r,Rect(16,16,r.width()+16,r.height()+16),null)
+                    }
+                }
                 val alternative = read(original,vertical)
                 if (alternative.second && matchesScript(alternative.first)) alternative else primary
             } else primary
@@ -99,9 +108,10 @@ internal class LocalTranslator(private val language: String) : Closeable {
             // original lines to a low-resolution rescan, without painting over the original.
             val rawLetters = full.filter(Char::isLetterOrDigit).lowercase()
             val rescanned = candidate.filter(Char::isLetterOrDigit).lowercase()
-            val preferFull = !area.overlay && rawLetters.length >= 12 && rawLetters.length == rescanned.length &&
+            val preferFull = !area.overlay && rawLetters.length >= 12 &&
                 support.any { it.text.count(Char::isLetter) >= 5 && it.confidence >= .80f } &&
-                rawLetters.indices.count { rawLetters[it] != rescanned[it] } <= 1 && matchesScript(full)
+                ((rawLetters.length == rescanned.length && rawLetters.indices.count { rawLetters[it] != rescanned[it] } <= 1) ||
+                    (rawLetters.length == rescanned.length+1 && rawLetters.endsWith(rescanned))) && matchesScript(full)
             val text = if (preferFull) full else candidate
             val verified = preferFull || confident || agreement || (matchesScript(text) && area.rect.width() <= 688 && area.rect.height() <= 1168 &&
                 verify(page,area,vertical,text))
@@ -122,8 +132,8 @@ internal class LocalTranslator(private val language: String) : Closeable {
         return blocks.filter { block ->
             val text = block.text.trim()
             val letters = text.filter(Char::isLetter)
-            letters.length >= 2 && !letters.all(Char::isUpperCase) &&
-                block.lines.any { it.confidence >= .45f }
+            matchesScript(text) && (!letters.all(Char::isUpperCase) || text.trim().contains(' ')) &&
+                !SpeechAreas.sound.matches(text) && block.lines.any { it.confidence >= .45f }
         }.mapNotNull { block ->
             block.boundingBox?.let { LineEvidence(it,block.text.replace('\n',' '),block.lines.map { line -> line.confidence }.average().toFloat()) }
         }.take(48)
@@ -146,7 +156,7 @@ internal class LocalTranslator(private val language: String) : Closeable {
 
     private suspend fun verify(page: Bitmap, area: Area, vertical: Boolean, text: String): Boolean {
         val input = SpeechAreas.crop(page,area)
-        val scaled = Bitmap.createScaledBitmap(input,input.width*9/10,input.height*9/10,true)
+        val scaled = Bitmap.createScaledBitmap(input,maxOf(32,input.width*9/10),maxOf(32,input.height*9/10),true)
         input.recycle()
         val second = read(scaled,vertical).first
         return second == text || sameLetters(second,text)
